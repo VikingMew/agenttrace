@@ -42,14 +42,14 @@ V1 采用 **PostgreSQL 原生机制 + pgAudit + 独立 WORM**。按 [V1 完整�
 
 ## 连接池下的审计关联
 
-每个业务写请求使用独立事务，可在其中原子追加多条相关记录。服务端核验操作者后，在业务 SQL 之前通过参数化的 `set_config('application_name', $1, true)` 设置事务级标签 `at:<request_id>`。标签只含请求 UUID。事务提交或回滚后自动恢复，禁止跨请求共用未结束的事务。
+每个业务写请求使用独立事务，可在其中原子追加多条相关记录。V1 不内置应用鉴权，调用方负责核验操作者身份后传入 `actor_id` / `actor_type`。在业务 SQL 之前通过参数化的单条语句设置事务级标签 `set_config('application_name', 'at:' || $1::text, true)`（标签只含请求 UUID），事务提交或回滚后自动恢复，禁止跨请求共用未结束的事务。
 
-日志前缀包含 `%m %c %p %x %u %d %a`，用于关联时间、数据库会话、进程、事务、数据库用户、库名与请求标签。服务端另记受保护的请求审计记录，包含 request_id、已验证 actor_id / actor_type、目标链、操作和结果，允许定位回滚请求。成功请求再对照事件行。Agent 事件通过执行头及请求记录关联实际操作者。application_name 可由连接设置，仅作关联线索，不能充当身份证明。
+日志前缀包含 `%m %c %p %x %u %d %a`，用于关联时间、数据库会话、进程、事务、数据库用户、库名与请求标签。成功请求直接对照事件行与执行头追溯实际操作者；`application_name` 可由连接设置，仅作关联线索，不能充当身份证明。针对回滚请求的独立外部请求审计记录暂不纳入 V1，后续按需补充。
 
 ## 原始报文容量和日志边界
 
 - `raw BYTEA` 随事件保存，常规列表查询只取结构化列。按需读取原文，归档时分批处理。用代表性多模态报文测量 TOAST 空间、WAL 增量、复制延迟和归档吞吐量。配置最大可接受报文，超限时显式拒绝并报警，不静默截断。
 - SQL 使用绑定参数，禁止拼接正文。设置 `pgaudit.log_parameter = off`、`log_parameter_max_length = 0`、`log_parameter_max_length_on_error = 0`。关闭参数记录不能遮盖 SQL 字面量。函数异常、应用日志、代理及归档重试只记录必要标识和错误码，禁止输出原始参数、提示词或凭据。
-- 验收时在同一连接依次执行不同用户的成功、冲突和回滚请求，确认标签不串用。用含唯一测试标记的大报文检查正常及异常日志，要求能定位请求且检索不到正文标记。归档格式及滞留告警见[数据模型](data-model.md#worm-归档与核对)。
+- 验收时在同一连接依次执行不同用户的成功、冲突和回滚请求，确认 `at:<request_id>` 标签不串用。用含唯一测试标记的大报文检查正常及异常日志，要求能定位请求且检索不到正文标记。归档格式及滞留告警见[数据模型](data-model.md#worm-归档与核对)。
 
 参考 [事务级设置](https://www.postgresql.org/docs/current/sql-set.html)、[PostgreSQL 日志参数](https://www.postgresql.org/docs/current/runtime-config-logging.html)、[TOAST](https://www.postgresql.org/docs/current/storage-toast.html) 和 [pgAudit 参数](https://github.com/pgaudit/pgaudit#pgauditlog_parameter)。

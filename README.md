@@ -72,7 +72,7 @@ Conversation Chain 记录对话节点之间的父子关系。每次 Agent 运行
 | `seq_no` | 每条 Conversation 内从 1 开始，跨段连续 | `UNIQUE (conversation_id, seq_no)` |
 | `step_no` | 每个 Agent 内从 1 开始 | `UNIQUE (agent_run_id, step_no)` |
 
-业务序号不用 PostgreSQL 的 [SEQUENCE 或基于序列的 IDENTITY](https://www.postgresql.org/docs/current/functions-sequence.html)。在 READ COMMITTED 事务中，先用 SELECT FOR UPDATE 锁住所属对话或执行的头部行，再用后续语句核对幂等键和封口状态，读取本链最大序号加一，空链从 1 开始。锁定期间完成插入，回滚不占号。
+业务序号不用 PostgreSQL 的 [SEQUENCE 或基于序列的 IDENTITY](https://www.postgresql.org/docs/current/functions-sequence.html)。在 READ COMMITTED 事务中，先用 `SELECT ... FOR NO KEY UPDATE` 锁住所属对话或执行的头部行（同链互斥且不阻塞外键的 `FOR KEY SHARE`），再用后续语句核对幂等键和封口状态，读取本链最大序号加一，空链从 1 开始。锁定期间完成插入，回滚不占号。
 
 ### 3. 追加封口记录
 

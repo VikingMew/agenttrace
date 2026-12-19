@@ -113,15 +113,15 @@ pub trait WormStore: Send + Sync {
 
 - **核心任务**
   1. 编写 4 份增量迁移 SQL：六张表（四张核心表与 `archive_receipts` 只追加，仅 `archive_outbox` 可更新）、保护触发器与推导视图、[13 个受控函数](pg-schema-and-functions.md#52-函数清单)（9 个业务函数、4 个归档函数，均使用 `SECURITY DEFINER`）、4 个角色权限隔离脚本。
-     - READ COMMITTED 下先锁对话或执行头部行，再用后续语句查重、检查封口和按链取最大序号加一。段起点、封口与关闭状态从事件推导。
-     - 同时锁两层时先对话后执行，执行按祖先到后代、同级 UUID 排序。恢复时从叶到根封口，最后结束当前段。每次封口同事务创建独立归档任务。
-  2. 落实固定 SQLSTATE 错误码约定（如已封口拒写、段未结束拒开新段、存在未封口 Agent 拒结束段、幂等键内容冲突、非法分叉点）。
-  3. 明确 `pgAudit` 推荐配置模板与 `set_config(..., true)` 事务上下文规范。
+     - READ COMMITTED 下先用 `SELECT ... FOR NO KEY UPDATE` 锁对话或执行头部行（同链互斥且不阻塞外键 `FOR KEY SHARE`），再用后续语句先查重、再检查封口和按链取最大序号加一。段起点、封口与关闭状态从事件推导。
+     - 同时锁两层时先对话后执行，执行按祖先到后代、同级 UUID 排序。恢复函数使用独立 `p_recovery_request_id` 与 `p_block_end_request_id`，从叶到根封口后结束当前段。`start_agent_run` 由服务端生成执行 ID，重试复用。每次封口同事务创建独立归档任务。
+  2. 落实固定 SQLSTATE 错误码约定（如已封口拒写、段未结束拒开新段、存在未封口 Agent 拒结束段、幂等键内容冲突、非法分叉点），并为 `CONVERSATION_BLOCK_ENDED` / `CONVERSATION_CLOSED` 补齐 payload 校验约束与部分索引。
+  3. 明确 `pgAudit` 推荐配置模板与单次往返的 `set_config(..., true)` 事务上下文规范（V1 不内置应用鉴权，暂不做回滚请求的独立外部审计存储）。
 - **验收标准**
   - 应用账号 `agenttrace_app` 直接执行 `INSERT/UPDATE/DELETE/TRUNCATE` 全部六张表均被拒绝（§11.10(d)/(g)）。
   - 模拟完整场景：对话开启 → Agent 启动 → 工具调用失败 → `ERROR` → `RETRY` → 用户取消 → `AGENT_SEALED(cancelled)` → `CONVERSATION_BLOCK_ENDED` → 历史分叉 → 原链与子链均满足连续序号与不可变性（§11.10(f)）。
-  - 并发测试：多线程并发追加事件、同时追加与封口、并发 `end_conversation_block` 与 `seal_agent_run` 均无跳号、无死锁、无封口后写入。
-  - 恢复测试覆盖父子封口顺序、零执行段和过期恢复请求。封口事务回滚时事件和任务同时消失。
+  - 并发测试：多线程并发追加事件、同时追加与封口、并发 `end_conversation_block` 与 `seal_agent_run` 均无跳号、无死锁、无封口后写入；验证对话追加期间 `FOR NO KEY UPDATE` 不阻塞外键引用的 `fork_conversation` 与 `record_archive_receipt`。
+  - 恢复测试覆盖父子封口顺序、零执行段、过期恢复请求及双幂等键（`p_recovery_request_id` / `p_block_end_request_id`）重放。封口事务回滚时事件和任务同时消失。
   - 幂等测试：相同 `request_id` 同内容返回原记录；相同 `request_id` 不同内容报错且不消耗序号。
 
 ### M2：Rust 核心模型与受控写入 SDK
@@ -170,9 +170,13 @@ pub trait WormStore: Send + Sync {
   2. 验证 `pgAudit` 日志能通过 `txid` / 事务上下文关联到业务操作者与 `request_id`（§11.10(e)）。
   3. 固化版本基线、迁移变更记录与验证报告模板（§11.10(k)）。
 
-## 4. 进入编码前待拍板的细节
+## 4. 明确边界与进入编码前待拍板的细节
 
-以下决策点不影响当前总体架构，但在进入 M1/M2 编码前建议确认：
+**V1 明确不做**：
+- 不内置应用层身份认证与访问控制（ACL/鉴权由外部接入方负责，AgentTrace 只记录传入的 `actor_id`/`actor_type` 并校验数据完整性）。
+- 暂不构建针对回滚事务的独立外部请求审计存储（数据库侧仍由 PostgreSQL / `pgAudit` 记录事务与 `at:<request_id>` 标签，后续按需扩展）。
+
+以下技术细节不影响当前总体架构，在进入 M1/M2 编码前建议确认：
 
 1. **数据库驱动选择**：优先 `sqlx`（支持内嵌迁移和 `PgListener`，开发效率高）还是 `tokio-postgres`（更贴近底层协议）？
 2. **`HUMAN_INTERVENTION` 边界**：V1 暂定仅允许在开放的 ConversationBlock 内记录。是否存在需要在 Block 之外（段间）记录人工干预的业务场景？

@@ -60,7 +60,7 @@
 | `CONVERSATION_BLOCK_ENDED` | 关闭当前段，保存 first_seq_no、last_seq_no、agent_count 和 last_agent_run_id。末号包含本事件。最后一个 Agent 按挂载顺序确定，无挂载时为 NULL |
 | `CONVERSATION_CLOSED` | 仅在没有开放段时追加，记录 total_events 和 last_seq_no，均含自身。此后原链拒绝追加，既有分段边界仍可分叉 |
 
-例如父链 A 的第 5、11 条是分段结束事件。B 从 A 的第 5 条分叉时，只继承 A 的 1–5，随后接 B 自身的 1、2、3 等事件。重新生成第二段时沿用第一段的结束边界，在新链重放第二段输入。首段之前没有合法边界，首段重做时新建根会话，强制填写 `redo_of_event_id`。数据库校验目标是另一会话的首段结束事件，且操作者有权读取来源。连续重做逐次指向直接来源。该引用只供追溯，不继承上下文或访问权限。原段未结束时先收尾。
+例如父链 A 的第 5、11 条是分段结束事件。B 从 A 的第 5 条分叉时，只继承 A 的 1–5，随后接 B 自身的 1、2、3 等事件。重新生成第二段时沿用第一段的结束边界，在新链重放第二段输入。首段之前没有合法边界，首段重做时新建根会话，强制填写 `redo_of_event_id`。数据库校验目标是另一会话的首段结束事件。连续重做逐次指向直接来源。该引用只供追溯，不继承上下文。V1 不内置鉴权与访问控制，来源读取权限由外部接入方自行负责。原段未结束时先收尾。
 
 ## Agent 层
 
@@ -105,7 +105,7 @@
 
 1. **分叉与分段。** 用复合外键校验分叉事件归属，触发器核查类型为 CONVERSATION_BLOCK_ENDED。分段结束时锁定对话头部行，检查本段每条挂载均已封口，按挂载记录生成计数和末次执行 ID。
 2. **唯一封口。** 对 agent_events 建立条件为 `event_type = 'AGENT_SEALED'` 的 agent_run_id 部分唯一索引。对 CONVERSATION_CLOSED 按 conversation_id 同样限制。触发器拒绝封口后的新写入。
-3. **连续编号与幂等。** 强制 `UNIQUE (conversation_id, seq_no)` 和 `UNIQUE (agent_run_id, step_no)`。在 READ COMMITTED 事务中，先单独执行 `SELECT ... FOR UPDATE` 锁住对应的 conversations 或 agent_runs 行。取得锁后用后续语句查重、检查封口并按当前链计算 `COALESCE(MAX(seq_no), 0) + 1` 或 `COALESCE(MAX(step_no), 0) + 1`，持锁插入至提交。重复请求内容相同则返回原记录，内容冲突则拒绝。失败整体回滚，不使用 SEQUENCE 或 IDENTITY 分配业务序号。
+3. **连续编号与幂等。** 强制 `UNIQUE (conversation_id, seq_no)` 和 `UNIQUE (agent_run_id, step_no)`。在 READ COMMITTED 事务中，先单独执行 `SELECT ... FOR NO KEY UPDATE` 锁住对应的 conversations 或 agent_runs 行（同锁互斥且不阻塞外键引用的 `FOR KEY SHARE`）。取得锁后用后续语句先查重、再检查封口并按当前链计算 `COALESCE(MAX(seq_no), 0) + 1` 或 `COALESCE(MAX(step_no), 0) + 1`，持锁插入至提交。重复请求内容相同则返回原记录，内容冲突则拒绝。失败整体回滚，不使用 SEQUENCE 或 IDENTITY 分配业务序号。
 4. **保护历史。** 应用角色只可调用受控函数。撤销核心表的直接 INSERT、UPDATE、DELETE、TRUNCATE 权限，使用保护触发器拒绝改删和清空。pgAudit 日志外发至独立 WORM。
 5. **挂载一致。** 以复合外键匹配执行 ID 与 conversation_id，对非空 agent_run_id 建唯一索引。同一事务创建执行头、挂载事件与 AGENT_STARTED。提交前检查每次执行恰有一次挂载。复合外键引用端的目标列组合均建立对应唯一约束。
 6. **并发互斥。** 同一条链的追加和封口先取得同一头部行锁，再检查最新封口记录。需要同时锁两层时先锁 Conversation，再锁 Agent。并发冲突导致事务中止时使用原请求键重试。
@@ -124,14 +124,14 @@ Agent 封口、Block 分段结束和 Conversation 关闭各自产生可独立归
 
 ### 中断恢复
 
-1. 由外部执行服务判断超时与失联，授权人员也可显式取消。恢复请求须指定本段 USER_INPUT 事件 ID 和理由。等待人工审批或长时间无事件不能单独作为失败依据。
-2. 外部执行服务先停止旧执行者的写入授权。恢复函数按上述顺序取锁，再核对请求幂等键、当前开放段起点和执行状态。拒绝针对过期段的新请求。新挂载也必须匹配当前段起点。
-3. 在同一事务内记录恢复主体、原因、请求号和实际恢复时间。自动恢复追加 `RECOVERY_STARTED` 对话事件，人工接管使用 `HUMAN_INTERVENTION`。从叶到根只为未封口执行追加 AGENT_SEALED，失联标为 failed，显式取消标为 cancelled。保留原终态，不补造模型或工具结果。
-4. 最后追加 CONVERSATION_BLOCK_ENDED。若仅有 USER_INPUT，允许零执行结束，agent_count 为 0、last_agent_run_id 为 NULL。恢复后可接受下一段或关闭会话。重试按原请求返回既有结果，不能作用于下一段。封口只记录本系统的终止决定，外部工具是否仍在运行须另行核实。
+1. 由外部执行服务判断超时与失联，外部服务也可发起显式取消（V1 不内置鉴权，操作授权由外部接入方保证）。恢复请求须指定本段 USER_INPUT 事件 ID、理由以及两个独立的幂等键（恢复/封口请求号 `recovery_request_id` 与段结束请求号 `block_end_request_id`）。等待人工审批或长时间无事件不能单独作为失败依据。
+2. 外部执行服务先停止旧执行者的写入。恢复函数按上述顺序取锁，再核对请求幂等键、当前开放段起点和执行状态。拒绝针对过期段的新请求。新挂载也必须匹配当前段起点。
+3. 在同一事务内记录恢复主体、原因、请求号和实际恢复时间。自动恢复以 `recovery_request_id` 追加 `RECOVERY_STARTED` 对话事件，人工接管使用 `HUMAN_INTERVENTION`。从叶到根只为未封口执行追加 AGENT_SEALED（各执行分属不同 `agent_run_id` 链，可共用 `recovery_request_id`），失联标为 failed，显式取消标为 cancelled。保留原终态，不补造模型或工具结果。
+4. 最后以 `block_end_request_id` 追加 CONVERSATION_BLOCK_ENDED（与前述恢复事件在 `conversation_events` 中满足 `UNIQUE (conversation_id, request_id)`）。若仅有 USER_INPUT，允许零执行结束，agent_count 为 0、last_agent_run_id 为 NULL。恢复后可接受下一段或关闭会话。重试按原请求返回既有结果，不能作用于下一段。封口只记录本系统的终止决定，外部工具是否仍在运行须另行核实。
 
 ### 幂等比对
 
-每张事件表以所属链 ID 和 request_id 为唯一键。先验证身份及权限，再查重，最后才判断能否追加。已成功的请求在封口后重传仍可返回原结果。比对 event_type、已核实的主体及类型、挂载或调用关联字段、调用方提交的 payload 和 raw。创建执行时同时比对执行头的业务字段、父执行和触发事件，重试复用已生成的执行 ID。
+每张事件表以所属链 ID 和 request_id 为唯一键。V1 不内置应用鉴权，受控函数内先查重，再判断能否追加；已成功的请求在封口后重传仍可返回原结果。比对 event_type、传入的主体及类型、挂载或调用关联字段、调用方提交的 payload 和 raw。创建执行时由受控函数生成执行 ID，幂等校验同时比对执行头的业务字段、父执行和触发事件，重试复用已生成的执行 ID。
 
 payload 按 JSONB 语义比较，排除受控函数生成的计数、时间、序号和标识。raw 仅在键命中时用 BYTEA 逐字节比较，采用 `IS NOT DISTINCT FROM` 区分 NULL 与空串。字段冲突拒绝并记录请求号，不输出正文。V1 不存幂等摘要。
 
