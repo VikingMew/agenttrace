@@ -42,7 +42,7 @@ agenttrace-sdk   agenttrace-archiver   agenttrace-verifier
 
 权限与部署隔离收益：
 - `agenttrace-sdk` 仅依赖 `agenttrace-core` 与 `agenttrace-pg`，**不接触 WORM 凭证**，运行期使用 `agenttrace_app` 角色。
-- `agenttrace-archiver` 独立进程运行，使用 `agenttrace_archiver` 角色与 WORM 只写不删凭证。
+- `agenttrace-archiver` 独立进程运行，使用 `agenttrace_archiver` 角色与 WORM 条件写入、列举版本、回读及保留策略查询权限，禁止删除。
 - `agenttrace-verifier` 独立运行，仅使用 `agenttrace_verifier` 只读数据库账号与 WORM 只读凭证。
 
 ## 2. 关键技术选型与边界设计
@@ -112,13 +112,16 @@ pub trait WormStore: Send + Sync {
 ### M1：数据库内核与权限模型
 
 - **核心任务**
-  1. 编写 4 份增量迁移 SQL：核心 4 表与辅助 5 表、保护触发器与推导视图、12 个 `SECURITY DEFINER` 受控函数、4 个角色权限隔离脚本。
+  1. 编写 4 份增量迁移 SQL：六张表（四张核心表与 `archive_receipts` 只追加，仅 `archive_outbox` 可更新）、保护触发器与推导视图、[13 个受控函数](pg-schema-and-functions.md#52-函数清单)（9 个业务函数、4 个归档函数，均使用 `SECURITY DEFINER`）、4 个角色权限隔离脚本。
+     - READ COMMITTED 下先锁对话或执行头部行，再用后续语句查重、检查封口和按链取最大序号加一。段起点、封口与关闭状态从事件推导。
+     - 同时锁两层时先对话后执行，执行按祖先到后代、同级 UUID 排序。恢复时从叶到根封口，最后结束当前段。每次封口同事务创建独立归档任务。
   2. 落实固定 SQLSTATE 错误码约定（如已封口拒写、段未结束拒开新段、存在未封口 Agent 拒结束段、幂等键内容冲突、非法分叉点）。
   3. 明确 `pgAudit` 推荐配置模板与 `set_config(..., true)` 事务上下文规范。
 - **验收标准**
-  - 应用账号 `agenttrace_app` 直接执行 `INSERT/UPDATE/DELETE/TRUNCATE` 核心表与 `archive_receipts` 均被拒绝（§11.10(d)/(g)）。
+  - 应用账号 `agenttrace_app` 直接执行 `INSERT/UPDATE/DELETE/TRUNCATE` 全部六张表均被拒绝（§11.10(d)/(g)）。
   - 模拟完整场景：对话开启 → Agent 启动 → 工具调用失败 → `ERROR` → `RETRY` → 用户取消 → `AGENT_SEALED(cancelled)` → `CONVERSATION_BLOCK_ENDED` → 历史分叉 → 原链与子链均满足连续序号与不可变性（§11.10(f)）。
   - 并发测试：多线程并发追加事件、同时追加与封口、并发 `end_conversation_block` 与 `seal_agent_run` 均无跳号、无死锁、无封口后写入。
+  - 恢复测试覆盖父子封口顺序、零执行段和过期恢复请求。封口事务回滚时事件和任务同时消失。
   - 幂等测试：相同 `request_id` 同内容返回原记录；相同 `request_id` 不同内容报错且不消耗序号。
 
 ### M2：Rust 核心模型与受控写入 SDK
@@ -126,10 +129,11 @@ pub trait WormStore: Send + Sync {
 - **核心任务**
   1. 初始化 Cargo Workspace 与 `agenttrace-core`：强类型事件载荷结构、`RawBytes` / `RawPartsBuilder`、Bundle v1 确定性序列化与反序列化、三态核对报告数据结构。
   2. 实现 `agenttrace-pg`：封装全部受控函数调用、事务上下文注入（`actor_id` / `request_id` / `trace_entity_id`）、连接池管理、序列化冲突自动原键重试策略。
-  3. 实现 `agenttrace-sdk`：提供会话生命周期、Agent 运行句柄、子 Agent 启动、脱敏边界辅助器，以及沿父链回溯读取分支完整历史的查询接口。
+  3. 实现 `agenttrace-sdk`：提供会话生命周期、Agent 运行句柄、子 Agent 启动、中断恢复、首段重做来源关联、脱敏边界辅助器，以及沿父链回溯读取分支完整历史的查询接口。
 - **验收标准**
   - 单元测试覆盖 `raw` 的 `NULL` vs 空字节 vs 二进制拼接分离往返无损。
   - 确定性序列化属性测试：相同逻辑输入无论 JSON 字段构造顺序如何，输出字节流 100% 一致。
+  - 当前分支由客户端维护。仅切换分支或回滚查看时不写库。
   - SDK 集成测试覆盖 [README 操作矩阵](../README.md#操作对两条链的影响) 中全部 11 种用户操作（正常发送、重新生成、编辑历史、历史分叉、工具重试、模型切换、失败、取消、完整重做、切换分支视图、回滚）。
 
 ### M3：WORM 归档引擎（Outbox Worker）
@@ -140,13 +144,14 @@ pub trait WormStore: Send + Sync {
 - **验收标准**
   - 封口后毫秒/秒级自动触发归档，Agent → Block → Conversation 按依赖顺序全部转为 `ARCHIVED`。
   - 故障注入：上传成功但回写数据库前进程崩溃 → 重启后重试命中 `AlreadyExists` → 逐字节核对一致后补齐凭据，无重复版本。
+  - 任务重建测试覆盖仅补缺失任务、保留既有冲突状态、凭据独立于任务、过期租约拒绝回写。首次上传及重试均须回读固定版本并校验保留策略。
   - 冲突注入：远端同 key 存在不同字节内容 → 标记 `CONFLICT` 而不覆写，且数据库仍保持 `SEALED` 不重新开放写入。
 
 ### M4：独立核对器与合规副本导出
 
 - **核心任务**
   1. 实现 `agenttrace-verifier`：从 WORM `ListObjectVersions` 独立发起双向核对，完整实现 [核对协议](worm-archival-and-verification.md#4-独立完整性核对器verifier设计) 中 10 类异常码检测与三态结论输出。
-  2. 实现副本导出：机器可读 JSON Bundle Set 与人可读 Markdown/HTML 审计报告（含继承路径拼接、UTC 时间、操作者、WORM 版本号与核对结论）。
+  2. 实现副本导出：机器可读 ZIP（JSON Bundle Set、清单与核对报告） 与人可读 Markdown/HTML 审计报告（含继承路径拼接、UTC 时间、操作者、WORM 版本号与核对结论）。
   3. 实现 `agenttrace-cli`：提供 `agenttrace migrate`、`agenttrace archiver run`、`agenttrace verify`、`agenttrace export` 子命令。
 - **验收标准**
   - 正常完整归档链核对输出 `VERIFIED`。
@@ -170,7 +175,6 @@ pub trait WormStore: Send + Sync {
 以下决策点不影响当前总体架构，但在进入 M1/M2 编码前建议确认：
 
 1. **数据库驱动选择**：优先 `sqlx`（支持内嵌迁移和 `PgListener`，开发效率高）还是 `tokio-postgres`（更贴近底层协议）？
-2. **首段重做策略**：当前设计暂定首段重做时新建根会话（[data-model.md](data-model.md#2-conversation_events)）。是否需要额外记录一个“逻辑重试来源会话 ID”用于 UI 关联，还是保持完全独立根会话？
-3. **`HUMAN_INTERVENTION` 边界**：V1 暂定仅允许在开放的 ConversationBlock 内记录。是否存在需要在 Block 之外（段间）记录人工干预的业务场景？
-4. **单条 `raw` 体积上限**：Bundle v1 采用确定性 JSON + Base64 编码，对中小文本/工具载荷最简洁；如果单次 Agent 运行预期包含几十 MB 以上的二进制媒体（如截图/音视频/大文件），是否需要在 M2 前就预留大对象分片或 tar 流式归档方案（Bundle v2）？
-5. **WORM 保留期配置粒度**：全库统一默认保留期（如 7 年），还是需要按租户/对话/合规策略在封口或归档配置中区分保留期？
+2. **`HUMAN_INTERVENTION` 边界**：V1 暂定仅允许在开放的 ConversationBlock 内记录。是否存在需要在 Block 之外（段间）记录人工干预的业务场景？
+3. **单条 `raw` 体积上限**：Bundle v1 采用确定性 JSON + Base64 编码，对中小文本/工具载荷最简洁；如果单次 Agent 运行预期包含几十 MB 以上的二进制媒体（如截图/音视频/大文件），是否需要在 M2 前就预留大对象分片或 tar 流式归档方案（Bundle v2）？
+4. **WORM 保留期配置粒度**：全库统一默认保留期（如 7 年），还是需要按租户/对话/合规策略在封口或归档配置中区分保留期？

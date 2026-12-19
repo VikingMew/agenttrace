@@ -23,7 +23,7 @@ Conversation 1  [Agent A] → [Agent B]
 
 两条路径分别是 A → B → C → D 和 A → B → E → F。它们共享完整的 A 和 B。即使 B 已经结束，也要等所在的 ConversationBlock 结束后才能分叉。
 
-[V1 数据模型与字段](docs/data-model.md)采用四张核心表。对话层为 `conversations` 和 `conversation_events`，执行层为 `agent_runs` 和 `agent_events`。两张事件表都用 `raw BYTEA` 保存原始字节，用 `payload JSONB` 保存结构化事实。ConversationBlock 由事件边界划分。
+[V1 数据模型与字段](docs/data-model.md)共六张表。四张核心表和归档凭据表 `archive_receipts` 只追加，归档任务表 `archive_outbox` 是唯一可更新的表。对话层为 `conversations` 和 `conversation_events`，执行层为 `agent_runs` 和 `agent_events`。两张事件表都用 `raw BYTEA` 保存原始字节，用 `payload JSONB` 保存结构化事实。ConversationBlock 由事件边界划分。
 
 ## 操作对两条链的影响
 
@@ -43,7 +43,7 @@ Conversation Chain 记录对话节点之间的父子关系。每次 Agent 运行
 | 切换历史分支 | 只改变当前视图指针 | 原链不变 |
 | 回滚到历史版本 | 更新视图指针，或从历史节点创建分支 | 原链不变 |
 
-所有分叉都遵守 ConversationBlock 的结束边界。首段重做暂按新建根会话处理。回滚后若继续发送消息，再为这次执行新建 Agent Chain。
+所有分叉都遵守 ConversationBlock 的结束边界。首段重做创建独立根会话，通过 `redo_of_event_id` 关联原首段结束事件，不继承原回答。回滚后若继续发送消息，再为这次执行新建 Agent Chain。
 
 **失败和取消也是完整的执行结果。** 例如，工具重试后仍然失败，原链保留首次调用、重试事件和失败结果，并以 `failed` 封存。用户随后重新执行任务时，新链从头开始，原链保持封存。
 
@@ -63,7 +63,7 @@ Conversation Chain 记录对话节点之间的父子关系。每次 Agent 运行
 
 ### 1. 审计事实只追加
 
-应用账号只能调用受控的数据库函数，不能直接写入或清空历史表。事件、封口记录和归档凭据只允许 INSERT。计数器和当前视图指针作为运行控制数据单独维护。分叉时检查父节点所在的 ConversationBlock 已封口，保留原有父子关系。
+应用账号只能调用受控的数据库函数，不能直接写入或清空历史表。事件、封口记录和归档凭据只允许 INSERT。当前视图由客户端维护。分叉时检查父节点所在的 ConversationBlock 已封口，保留原有父子关系。
 
 ### 2. 事务内连续编号
 
@@ -72,7 +72,7 @@ Conversation Chain 记录对话节点之间的父子关系。每次 Agent 运行
 | `seq_no` | 每条 Conversation 内从 1 开始，跨段连续 | `UNIQUE (conversation_id, seq_no)` |
 | `step_no` | 每个 Agent 内从 1 开始 | `UNIQUE (agent_run_id, step_no)` |
 
-业务序号不用 PostgreSQL 的 [SEQUENCE 或基于序列的 IDENTITY](https://www.postgresql.org/docs/current/functions-sequence.html)。追加时用 `SELECT ... FOR UPDATE` 锁定父级计数器行，核对请求唯一标识和封口记录。相同请求重试返回原结果，不重复取号。新请求仅在未封口时分配 `last_no + 1`，计数器递增与记录插入在同一事务中提交或回滚。
+业务序号不用 PostgreSQL 的 [SEQUENCE 或基于序列的 IDENTITY](https://www.postgresql.org/docs/current/functions-sequence.html)。在 READ COMMITTED 事务中，先用 SELECT FOR UPDATE 锁住所属对话或执行的头部行，再用后续语句核对幂等键和封口状态，读取本链最大序号加一，空链从 1 开始。锁定期间完成插入，回滚不占号。
 
 ### 3. 追加封口记录
 
@@ -88,7 +88,7 @@ Conversation Chain 记录对话节点之间的父子关系。每次 Agent 运行
 
 ### 5. 封口后立即归档到 WORM
 
-封口事务同时插入归档任务（Transactional Outbox）。事务提交后立即触发归档，不等待日终批处理。
+每次封口都在同一事务内写入封口事件和一条 `archive_outbox` 任务。提交后通知归档进程，进程也定期轮询到期任务。租约过期可重新领取。任务丢失时，用缺少凭据和任务的封口事件重建队列。归档凭据直接引用封口事件，核对时无需依赖任务状态。
 
 | 触发点 | 归档内容 |
 | --- | --- |
@@ -96,9 +96,9 @@ Conversation Chain 记录对话节点之间的父子关系。每次 Agent 运行
 | ConversationBlock 封口 | 对话原文、节点及父节点 ID、Agent 有序清单、起止序号、总数及各 Agent 的固定归档版本引用 |
 | Conversation 关闭 | 对话头部、关闭事件、事件总数和各段固定归档版本引用 |
 
-归档任务按固定对象标识幂等重试。遇到已写入的对象，先核对原文和版本，内容冲突时报告异常。上层归档若缺少下层版本引用，等待缺失凭据并重试。WORM 确认后才追加含固定版本标识的归档凭据。
+归档进程按固定对象标识幂等重试。遇到已写入的对象，先核对原文和版本，内容冲突时报告异常。上层归档若缺少下层版本引用，等待缺失凭据并重试。WORM 确认且固定版本回读核对通过后，才追加含版本标识的归档凭据。
 
-根据记录推导状态。无封口为 `OPEN`，已封口且尚无归档凭据为 `SEALED`，取得对应凭据后为 `ARCHIVED`。归档失败不会重新开放写入。
+仅根据封口事件和归档凭据推导实体状态。无封口为 `OPEN`，已封口且尚无归档凭据为 `SEALED`，取得对应凭据后为 `ARCHIVED`。归档失败不会重新开放写入。
 
 ### 6. 独立核对完整性
 

@@ -4,7 +4,7 @@
 
 ## 1. Schema 与表分类
 
-所有对象统一放在 `agenttrace` Schema 下，按不可变性分为两类：
+所有对象统一放在 `agenttrace` Schema 下，共六张表，分为五张只追加的审计事实表和一张可更新的运行控制表：
 
 | 分类 | 表名 | 写入模式 | 说明 |
 | --- | --- | --- | --- |
@@ -13,9 +13,6 @@
 | 审计事实表 | `agent_runs` | 只追加（INSERT） | Agent 执行不可变头部 |
 | 审计事实表 | `agent_events` | 只追加（INSERT） | Agent 执行层事件流 |
 | 审计事实表 | `archive_receipts` | 只追加（INSERT） | WORM 确认后的固定版本归档凭据 |
-| 运行控制表 | `conversation_counters` | 行锁更新 | 维护对话链 `last_seq_no`、当前开放段状态与关闭标记 |
-| 运行控制表 | `agent_run_counters` | 行锁更新 | 维护单次执行 `last_step_no` 与封口标记 |
-| 运行控制表 | `conversation_views` | 可变更新 | 记录每个根会话当前的视图指针，不影响历史链 |
 | 运行控制表 | `archive_outbox` | 状态流转 | 封口事务同事务写入的归档任务（Transactional Outbox） |
 
 > 审计事实表均挂载 `BEFORE UPDATE OR DELETE OR TRUNCATE` 保护触发器；`archive_receipts` 同样属于不可变审计证据。
@@ -33,6 +30,7 @@ CREATE TABLE agenttrace.conversations (
     root_conversation_id   UUID NOT NULL REFERENCES agenttrace.conversations (id),
     parent_conversation_id UUID NULL REFERENCES agenttrace.conversations (id),
     fork_after_event_id    UUID NULL,
+    redo_of_event_id       UUID NULL CHECK (redo_of_event_id IS NULL OR parent_conversation_id IS NULL),
     created_by             UUID NOT NULL,
     actor_type             TEXT NOT NULL CHECK (actor_type IN ('user', 'agent', 'system')),
     created_at             TIMESTAMPTZ NOT NULL,
@@ -53,6 +51,7 @@ CREATE TABLE agenttrace.conversation_events (
         'USER_INPUT',
         'AGENT_RUN_LINKED',
         'HUMAN_INTERVENTION',
+        'RECOVERY_STARTED',
         'ASSISTANT_OUTPUT',
         'CONVERSATION_BLOCK_ENDED',
         'CONVERSATION_CLOSED'
@@ -75,6 +74,7 @@ CREATE TABLE agenttrace.conversation_events (
 
 -- 补齐 conversations -> conversation_events 复合外键（校验分叉事件归属父会话）
 ALTER TABLE agenttrace.conversations
+    ADD CONSTRAINT fk_conv_redo FOREIGN KEY (redo_of_event_id) REFERENCES agenttrace.conversation_events (id),
     ADD CONSTRAINT fk_conv_fork_event
     FOREIGN KEY (parent_conversation_id, fork_after_event_id)
     REFERENCES agenttrace.conversation_events (conversation_id, id);
@@ -178,34 +178,7 @@ CREATE UNIQUE INDEX uq_agent_events_sealed
 ### 2.2 辅助控制表与归档表
 
 ```sql
--- 5. 对话计数器（并发互斥锁靶点）
-CREATE TABLE agenttrace.conversation_counters (
-    conversation_id         UUID PRIMARY KEY REFERENCES agenttrace.conversations (id),
-    last_seq_no             BIGINT NOT NULL DEFAULT 0 CHECK (last_seq_no >= 0),
-    open_block_first_seq_no BIGINT NULL CHECK (open_block_first_seq_no IS NULL OR open_block_first_seq_no >= 1),
-    is_closed               BOOLEAN NOT NULL DEFAULT FALSE,
-    CONSTRAINT chk_conv_counter_closed_no_open_block CHECK (
-        NOT is_closed OR open_block_first_seq_no IS NULL
-    )
-);
-
--- 6. Agent 计数器（并发互斥锁靶点）
-CREATE TABLE agenttrace.agent_run_counters (
-    agent_run_id UUID PRIMARY KEY REFERENCES agenttrace.agent_runs (id),
-    last_step_no BIGINT NOT NULL DEFAULT 0 CHECK (last_step_no >= 0),
-    is_sealed    BOOLEAN NOT NULL DEFAULT FALSE
-);
-
--- 7. 当前视图指针（纯运行控制数据，切换分支/回滚视图时更新）
-CREATE TABLE agenttrace.conversation_views (
-    root_conversation_id   UUID PRIMARY KEY REFERENCES agenttrace.conversations (id),
-    active_conversation_id UUID NOT NULL REFERENCES agenttrace.conversations (id),
-    updated_by             UUID NOT NULL,
-    updated_by_type        TEXT NOT NULL CHECK (updated_by_type IN ('user', 'agent', 'system')),
-    updated_at             TIMESTAMPTZ NOT NULL
-);
-
--- 8. 归档任务 Outbox（封口同事务写入）
+-- 5. 归档调度任务
 CREATE TABLE agenttrace.archive_outbox (
     id              UUID PRIMARY KEY,
     entity_type     TEXT NOT NULL CHECK (entity_type IN ('agent_run', 'conversation_block', 'conversation')),
@@ -222,6 +195,8 @@ CREATE TABLE agenttrace.archive_outbox (
     last_error      TEXT NULL,
     created_at      TIMESTAMPTZ NOT NULL,
     updated_at      TIMESTAMPTZ NOT NULL,
+    UNIQUE (entity_type, seal_event_id),
+    CHECK ((lease_owner IS NULL) = (lease_until IS NULL)),
     CONSTRAINT chk_outbox_entity_ref CHECK (
         (entity_type = 'agent_run' AND agent_run_id IS NOT NULL)
         OR
@@ -233,10 +208,9 @@ CREATE INDEX idx_archive_outbox_poll
     ON agenttrace.archive_outbox (state, next_retry_at)
     WHERE state IN ('PENDING', 'WAITING_DEPS', 'FAILED');
 
--- 9. 归档凭据（WORM 确认后只追加）
+-- 6. 归档凭据（WORM 确认后只追加）
 CREATE TABLE agenttrace.archive_receipts (
     id              UUID PRIMARY KEY,
-    outbox_id       UUID NOT NULL UNIQUE REFERENCES agenttrace.archive_outbox (id),
     entity_type     TEXT NOT NULL CHECK (entity_type IN ('agent_run', 'conversation_block', 'conversation')),
     conversation_id UUID NOT NULL REFERENCES agenttrace.conversations (id),
     agent_run_id    UUID NULL REFERENCES agenttrace.agent_runs (id),
@@ -258,7 +232,7 @@ CREATE TABLE agenttrace.archive_receipts (
 遵循 [README](../README.md#5-封口后立即归档到-worm)“根据记录推导状态”的要求，不在核心表保存可变状态列，而是提供只读视图：
 
 - `v_agent_run_status`：无 `AGENT_SEALED` → `OPEN`；有 `AGENT_SEALED` 无 `archive_receipts` → `SEALED`；有对应 `archive_receipts` → `ARCHIVED`。
-- `v_conversation_block_status`：针对已产生 `CONVERSATION_BLOCK_ENDED` 的分段，按是否存在对应 `archive_receipts` 推导 `SEALED` / `ARCHIVED`；若 `conversation_counters.open_block_first_seq_no IS NOT NULL`，表示存在 `OPEN` 段。
+- `v_conversation_block_status`：针对已产生 `CONVERSATION_BLOCK_ENDED` 的分段，按是否存在对应 `archive_receipts` 推导 `SEALED` / `ARCHIVED`；按 `seq_no` 倒序查找最近的 `USER_INPUT` 或 `CONVERSATION_BLOCK_ENDED`，若为前者，则另有一个从该输入开始的 `OPEN` 段。
 - `v_conversation_status`：按是否存在 `CONVERSATION_CLOSED` 与对应 `archive_receipts` 推导 `OPEN` / `SEALED` / `ARCHIVED`。
 
 ## 3. 保护触发器与数据库级不变量
@@ -272,7 +246,9 @@ CREATE TABLE agenttrace.archive_receipts (
 | `trg_conv_event_guard` | `conversation_events` `BEFORE INSERT` | 拒绝在已存在 `CONVERSATION_CLOSED` 的对话中写入；拒绝 `seq_no` 不连续 |
 | `trg_agent_event_guard` | `agent_events` `BEFORE INSERT` | 拒绝在已存在 `AGENT_SEALED` 的执行中写入；拒绝 `step_no` 不连续 |
 | `trg_agent_run_must_be_mounted` | `agent_runs` `AFTER INSERT`（`DEFERRABLE INITIALLY DEFERRED`） | 提交前检查每条 `agent_runs` 在 `conversation_events` 中恰有一条 `AGENT_RUN_LINKED`，且在 `agent_events` 中恰有一条 `step_no = 1` 的 `AGENT_STARTED` |
-| `trg_conv_view_same_root` | `conversation_views` `BEFORE INSERT OR UPDATE` | 校验 `active_conversation_id` 对应的 `root_conversation_id` 等于主键 `root_conversation_id` |
+| `trg_validate_redo` | `conversations` 插入前 | 重做来源必须是另一会话的首段结束事件，只有根会话允许填写 |
+| `trg_validate_archive_source` | 两张归档表插入前 | 按[归档协议](worm-archival-and-verification.md#11-固定对象键object-key)核对类型、封口事件、对话、执行和对象键。仅执行封口填写执行 ID |
+| `trg_outbox_guard` | `archive_outbox` 更新前 | 禁止更改任务 ID、封口来源、对象键与创建时间 |
 
 ## 4. 角色与最小权限隔离
 
@@ -280,43 +256,46 @@ CREATE TABLE agenttrace.archive_receipts (
 | --- | --- | --- | --- |
 | `agenttrace_owner` | Schema/表/函数所有者（仅迁移使用，禁止应用登录） | 全部 DDL/DML | 全部 |
 | `agenttrace_app` | Agent 应用接入账号（连接池使用） | 核心表仅 `SELECT`（或仅通过只读函数/视图读）；撤销全部 `INSERT/UPDATE/DELETE/TRUNCATE` | 仅 `EXECUTE` 业务写入与查询函数 |
-| `agenttrace_archiver` | WORM 归档 Worker | 审计表与 `archive_receipts` 仅 `SELECT`；无核心表写权限 | 仅 `EXECUTE` Outbox 领取、状态更新与 `record_archive_receipt` 函数 |
-| `agenttrace_verifier` | 独立核对与导出账号 | 审计表、`archive_receipts`、状态视图仅 `SELECT` | 仅 `EXECUTE` 只读查询函数（可选） |
+| `agenttrace_archiver` | WORM 归档 Worker | 五张审计事实表仅 `SELECT`；无直接写表权限 | 仅 `EXECUTE` Outbox 补建、领取、状态更新与 `record_archive_receipt` 函数 |
+| `agenttrace_verifier` | 独立核对与导出账号 | 五张审计事实表与状态视图仅 `SELECT` | 仅 `EXECUTE` 只读查询函数（可选） |
 
-所有受控写入函数均声明为 `SECURITY DEFINER SET search_path = agenttrace, pg_catalog`，由 `agenttrace_owner` 拥有，并显式 `REVOKE ALL ON FUNCTION ... FROM PUBLIC`。
+所有受控写入函数均声明为 `SECURITY DEFINER SET search_path = pg_catalog, agenttrace, pg_temp`，由 `agenttrace_owner` 拥有，并显式 `REVOKE ALL ON FUNCTION ... FROM PUBLIC`。
 
 ## 5. 受控写入函数与并发协议
 
 ### 5.1 统一规则
 
 1. **统一时间戳**：所有 `created_at` / `started_at` / `recorded_at` 在函数内部由 `clock_timestamp()` 生成，禁止调用方传入。
-2. **固定加锁顺序**：需要同时锁两层时，**必须先 `SELECT ... FOR UPDATE` 锁定 `conversation_counters`，再锁定 `agent_run_counters`**，杜绝跨层死锁。
+2. **锁与编号**。在 READ COMMITTED 下单独执行 `SELECT ... FOR UPDATE` 锁定所属头部行。跨层先锁 `conversations`，再按祖先到后代、同级 UUID 升序锁 `agent_runs`。锁后用后续语句检查幂等与封口状态，再按链取 `COALESCE(MAX(seq_no), 0) + 1` 或 `COALESCE(MAX(step_no), 0) + 1`。持锁插入至事务结束，回滚不占号。锁定头部不改写头部。
 3. **无哈希链的幂等校验**：
    - 追加事件时，先按 `(conversation_id, request_id)` 或 `(agent_run_id, request_id)` 查询已存在记录。
    - 若已存在：逐字段比对业务输入（`event_type`、`payload`、`raw IS NOT DISTINCT FROM`、`actor_id`/`actor_type`/`call_id` 等，不含 `recorded_at` 与 `id`）。完全一致则返回原记录；任一字段不同则抛出固定 SQLSTATE（如 `P0002` / `idempotency_conflict`），拒绝写入。
 4. **首段与状态机约束**：
-   - 无开放段（`open_block_first_seq_no IS NULL`）且未关闭时：只允许 `USER_INPUT`（开启新段）或 `CONVERSATION_CLOSED`（关闭对话）。
-   - 存在开放段（`open_block_first_seq_no IS NOT NULL`）时：允许 `AGENT_RUN_LINKED`、`HUMAN_INTERVENTION`、`ASSISTANT_OUTPUT`、`CONVERSATION_BLOCK_ENDED`；禁止再次 `USER_INPUT` 或直接 `CONVERSATION_CLOSED`。
-   - 对话已关闭（`is_closed = TRUE`）时：拒绝所有事件追加；但仍允许其他请求从本对话已有的 `CONVERSATION_BLOCK_ENDED` 事件分叉。
+   - 无开放段且未关闭时：只允许 `USER_INPUT`（开启新段）或 `CONVERSATION_CLOSED`（关闭对话）。
+   - 存在开放段时：允许 `AGENT_RUN_LINKED`、`HUMAN_INTERVENTION`、`RECOVERY_STARTED`、`ASSISTANT_OUTPUT`、`CONVERSATION_BLOCK_ENDED`；禁止再次 `USER_INPUT` 或直接 `CONVERSATION_CLOSED`。
+   - 对话已关闭时：拒绝所有事件追加；但仍允许其他请求从本对话已有的 `CONVERSATION_BLOCK_ENDED` 事件分叉。
 
 ### 5.2 函数清单
 
 | 函数名 | 锁目标 | 核心事务步骤 |
 | --- | --- | --- |
-| `create_root_conversation(p_conversation_id, p_created_by, p_actor_type)` | 无（新主键） | 插入 `conversations`（`root = id`）、初始化 `conversation_counters`、初始化 `conversation_views`；若 `p_conversation_id` 已存在且字段一致则幂等返回，冲突报错 |
-| `fork_conversation(p_conversation_id, p_parent_conversation_id, p_fork_after_event_id, p_created_by, p_actor_type, p_switch_view)` | 读父分叉事件 | 校验父事件为 `CONVERSATION_BLOCK_ENDED`，继承 `root_conversation_id`，插入 `conversations` 与 `conversation_counters`；按需更新 `conversation_views` |
-| `append_conversation_event(p_conversation_id, p_request_id, p_event_type, p_actor_id, p_actor_type, p_payload, p_raw)` | `conversation_counters` | 适用于 `USER_INPUT` / `HUMAN_INTERVENTION` / `ASSISTANT_OUTPUT`；查幂等 → 校验未关闭及段状态机 → 递增 `last_seq_no`（若 `USER_INPUT` 则置 `open_block_first_seq_no = new_seq`）→ 插入事件 |
-| `start_agent_run(p_conversation_id, p_agent_run_id, p_link_request_id, p_start_request_id, p_agent_meta..., p_parent_agent_run_id, p_trigger_event_id, p_link_payload, p_start_payload, p_start_raw)` | 先锁 `conversation_counters`（若有父 Agent 再锁父 `agent_run_counters`） | 单事务内：查 `p_link_request_id` 幂等 → 校验存在开放段 → 若为子 Agent 校验父执行同属本对话且触发事件有效 → 插入 `agent_runs`、`agent_run_counters(last_step_no=1)` → 插入 `AGENT_RUN_LINKED` → 插入 `step_no=1` 的 `AGENT_STARTED` |
-| `append_agent_event(p_agent_run_id, p_request_id, p_event_type, p_call_id, p_payload, p_raw)` | `agent_run_counters` | 适用于 `LLM_CALL` / `TOOL_CALL` / `TOOL_RESULT` / `ERROR` / `RETRY` / `MODEL_SWITCH`；查幂等 → 校验未封口 → 递增 `last_step_no` → 插入事件 |
-| `seal_agent_run(p_agent_run_id, p_request_id, p_outcome, p_extra_payload, p_raw)` | `agent_run_counters` | 查幂等 → 校验未封口 → 递增 `last_step_no` 并置 `is_sealed = TRUE` → 写入 `AGENT_SEALED`（服务端填充 `first_step_no=1`, `last_step_no`, `total_steps`, `outcome`）→ 同事务写入 `archive_outbox(entity_type='agent_run')` |
-| `end_conversation_block(p_conversation_id, p_request_id, p_actor_id, p_actor_type, p_extra_payload)` | 先锁 `conversation_counters`，再按 `agent_run_id` 升序锁定本段所有 `agent_run_counters` | 查幂等 → 校验存在开放段 → 校验本段内所有挂载的 Agent 均 `is_sealed = TRUE` → 统计 `agent_count` 与按 `seq_no` 最大的 `last_agent_run_id` → 递增 `last_seq_no` 并清空 `open_block_first_seq_no` → 写入 `CONVERSATION_BLOCK_ENDED` → 同事务写入 `archive_outbox(entity_type='conversation_block')` |
-| `close_conversation(p_conversation_id, p_request_id, p_actor_id, p_actor_type, p_extra_payload)` | `conversation_counters` | 查幂等 → 校验未关闭且无开放段 → 递增 `last_seq_no` 并置 `is_closed = TRUE` → 写入 `CONVERSATION_CLOSED`（填充 `total_events`, `last_seq_no`）→ 同事务写入 `archive_outbox(entity_type='conversation')` |
-| `switch_conversation_view(p_root_conversation_id, p_target_conversation_id, p_actor_id, p_actor_type)` | `conversation_views` | 校验目标对话属于该根会话，更新当前视图指针与 `clock_timestamp()` |
-| `claim_archive_tasks(p_worker_id, p_limit, p_lease_seconds)` | `archive_outbox` (`SKIP LOCKED`) | 领取到期任务并写入 `lease_until`、`lease_owner` |
-| `record_archive_receipt(p_outbox_id, p_worm_bucket, p_worm_version_id, p_content_length, p_worm_etag, p_retention_mode, p_retain_until)` | `archive_outbox` | 校验任务存在且未归档（已归档且凭据一致则幂等返回，不一致报错）→ 插入 `archive_receipts` → 更新 `archive_outbox.state = 'ARCHIVED'` |
-| `mark_archive_task_retry_or_conflict(p_outbox_id, p_state, p_next_retry_at, p_error)` | `archive_outbox` | 记录 `WAITING_DEPS` / `FAILED` / `CONFLICT` 及退避时间，不修改任何审计表 |
+| `create_root_conversation(p_conversation_id, p_created_by, p_actor_type, p_redo_of_event_id)` | 新主键 | 创建根会话，首段重做时核验来源读取权限并写入 `redo_of_event_id`，不继承历史 |
+| `fork_conversation(p_conversation_id, p_parent_conversation_id, p_fork_after_event_id, p_created_by, p_actor_type)` | 读取不可变父事件 | 核验分段结束边界，继承根 ID，创建子链。客户端自行选择当前分支 |
+| `append_conversation_event(p_conversation_id, p_request_id, p_event_type, p_actor_id, p_actor_type, p_payload, p_raw)` | 对话头 | 按段状态追加 USER_INPUT、HUMAN_INTERVENTION 或 ASSISTANT_OUTPUT |
+| `start_agent_run(p_conversation_id, p_agent_run_id, p_link_request_id, p_start_request_id, p_agent_meta..., p_parent_agent_run_id, p_trigger_event_id, p_link_payload, p_start_payload, p_start_raw, p_input_event_id)` | 对话头、可选父执行头 | 匹配当前段输入 ID，核对父执行同段且开放、触发事件归属正确。原子插入执行头、挂载与首事件 |
+| `append_agent_event(p_agent_run_id, p_request_id, p_event_type, p_call_id, p_payload, p_raw)` | 执行头 | 仅开放执行可追加模型、工具、错误、重试或模型切换事件 |
+| `seal_agent_run(p_agent_run_id, p_request_id, p_outcome, p_extra_payload, p_raw)` | 对话头、执行头 | 直接子执行全部封口后追加 AGENT_SEALED，填充终态和步数 |
+| `end_conversation_block(p_conversation_id, p_request_id, p_actor_id, p_actor_type, p_extra_payload)` | 对话头、本段执行头 | 核实全部挂载已封口，按挂载顺序统计数量与末次执行，写入含起止序号的 CONVERSATION_BLOCK_ENDED |
+| `recover_conversation_block(p_conversation_id, p_input_event_id, p_request_id, p_actor_id, p_actor_type, p_reason, p_outcome)` | 对话头、本段执行头 | 按[中断恢复](data-model.md#中断恢复)核对段起点和恢复授权，记录接管，从叶到根封口未结束执行，再结束本段 |
+| `close_conversation(p_conversation_id, p_request_id, p_actor_id, p_actor_type, p_extra_payload)` | 对话头 | 无开放段时追加 CONVERSATION_CLOSED，记录含自身的总数与末号 |
+| `rebuild_archive_tasks(p_limit)` | 任务唯一键 | 从三类封口事件补建同时缺少凭据和任务的记录，唯一键冲突跳过，保留已有调度状态 |
+| `claim_archive_tasks(p_worker_id, p_limit, p_lease_seconds)` | 到期任务行 | 用 FOR UPDATE SKIP LOCKED 领取未租用或租约已过期的 PENDING、WAITING_DEPS、FAILED 任务，设置租约并递增 attempt_count |
+| `record_archive_receipt(p_outbox_id, p_worker_id, p_attempt_count, p_worm_bucket, p_worm_version_id, p_content_length, p_worm_etag, p_retention_mode, p_retain_until)` | 任务行 | 回读成功后按任务来源插入凭据并置 ARCHIVED。已有凭据一致则返回，冲突则拒绝 |
+| `mark_archive_task_retry_or_conflict(p_outbox_id, p_worker_id, p_attempt_count, p_state, p_next_retry_at, p_error)` | 任务行 | 设置 WAITING_DEPS、FAILED 或 CONFLICT，记录错误码与退避时间。冲突须人工排查 |
 
-> **子 Agent 封口顺序说明**：`end_conversation_block` 按 `agent_run_id` 升序锁本段全部 `agent_run_counters`（包括子 Agent，因其在同一对话中被挂载），避免与并发 `seal_agent_run` 死锁，同时保证所有子 Agent 均已封口后才允许结束当前段。父 Agent 发生 `failed` 或 `cancelled` 时允许先独立封口，但所在 ConversationBlock 必须等其已启动的子 Agent 全部封口后才能结束。
+前九个函数供应用按授权调用，后四个仅供归档进程调用。创建会话按目标 ID 幂等，其余业务事件遵守[幂等比对](data-model.md#幂等比对)。仅切换视图或回滚查看时无需调用写入函数。
+
+每条 AGENT_SEALED、CONVERSATION_BLOCK_ENDED、CONVERSATION_CLOSED 都在同一事务中插入一条 PENDING 任务并调用 `pg_notify`，包括恢复时批量产生的封口。初次任务立即到期。领取事务先提交，再访问 WORM。回写前锁定任务并核验任务 ID、领取者、领取次数和未过期租约，防止旧 Worker 覆盖结果。完成或退出本次尝试时清空租约。凭据直接关联封口事件，实体状态不依赖任务行。
 
 ## 6. pgAudit 与连接池操作关联设计
 
@@ -324,13 +303,14 @@ CREATE TABLE agenttrace.archive_receipts (
 
 1. **事务内上下文注入**：Rust 数据访问层在开启每个数据库事务后、调用受控函数前，执行事务级本地配置（不泄漏给连接池下一次复用）：
    ```sql
-   SELECT set_config('application_name', 'agenttrace-app/v1', true);
+   -- 每条语句分别绑定请求 ID、主体 ID、请求 ID、目标 ID
+   SELECT set_config('application_name', 'at:' || $1::text, true);
    SELECT set_config('agenttrace.actor_id', $1, true);
-   SELECT set_config('agenttrace.request_id', $2, true);
-   SELECT set_config('agenttrace.trace_entity_id', $3, true);
+   SELECT set_config('agenttrace.request_id', $1, true);
+   SELECT set_config('agenttrace.trace_entity_id', $1, true);
    ```
 2. **pgAudit 策略**：
    - `pgaudit.log = 'ddl, role, write, function'`（核心表变更、权限/结构变更及受控函数调用均留痕）。
    - `pgaudit.log_parameter = off`（避免把可能包含业务敏感内容的 `raw` 字节直接打入数据库文本审计日志，与 [组件选型](postgresql-part11.md)“控制敏感参数的记录范围”一致）。
-   - `log_line_prefix` 包含 `%m [%p] %u@%d tx=%x app=%a`，结合 `txid_current()` 与受控函数内可选记录的轻量审计日志，可实现数据库层操作日志与业务 `request_id`/`actor_id` 的精确交叉定位。
+   - `log_line_prefix` 包含 `%m %c %p %x %u %d %a`，结合 `txid_current()` 与受控函数内可选记录的轻量审计日志，可实现数据库层操作日志与业务 `request_id`/`actor_id` 的精确交叉定位。
    - PostgreSQL / pgAudit 日志流独立外发至 WORM 存储，与 Trace 归档桶分离权限。

@@ -1,10 +1,10 @@
 # AgentTrace V1 数据模型
 
-设计稿，尚未实施。两层分别使用不可变头部和只追加的事件流。ConversationBlock 是同一对话中相邻两次分段边界之间的事件区间，不单独建表。计数器、视图指针、归档任务与凭据属于辅助数据。
+设计稿，尚未实施。两层分别使用不可变头部和只追加的事件流。ConversationBlock 是同一对话中相邻两次分段边界之间的事件区间，不单独建表。V1 共六张表。四张核心表和 `archive_receipts` 只追加，仅 `archive_outbox` 允许更新调度状态。当前视图由客户端维护。
 
 ## 字段约定
 
-除标有 `NULL` 的字段外，字段均必填。各表的 `id` 为 UUID 主键。所有时间由 PostgreSQL 写入函数调用 `clock_timestamp()` 生成，统一按 UTC 展示。
+除标有 `NULL` 的字段外，字段均必填。四张核心表的 `id` 为 UUID 主键。创建、执行和事件的记录时间由 PostgreSQL 写入函数调用 `clock_timestamp()` 生成，统一按 UTC 展示。
 
 两张事件表均包含以下字段。
 
@@ -31,6 +31,7 @@
 | `root_conversation_id` | UUID | 引用根会话。根指向自身，子链继承父链的根 |
 | `parent_conversation_id` | UUID NULL | 引用直接父会话，根为空 |
 | `fork_after_event_id` | UUID NULL | 引用父会话的分段结束事件，根为空 |
+| `redo_of_event_id` | UUID NULL | 仅首段重做的新根填写，外键指向原会话首个 CONVERSATION_BLOCK_ENDED |
 | `created_by` | UUID | 发起主体 |
 | `actor_type` | TEXT | 发起主体类型 |
 | `created_at` | TIMESTAMPTZ | 创建时间 |
@@ -54,11 +55,12 @@
 | `USER_INPUT` | 开启一段，保存用户输入。前一段未结束时禁止再开一段 |
 | `AGENT_RUN_LINKED` | 在当前段挂载一次执行，以 seq_no 确定挂载顺序 |
 | `HUMAN_INTERVENTION` | 记录人工审批、确认或覆盖的对象、决定和理由 |
+| `RECOVERY_STARTED` | 系统确认执行中断后，记录接管主体、请求号、原因和时间 |
 | `ASSISTANT_OUTPUT` | 保存实际交付给用户的内容，即使与模型输出不同 |
 | `CONVERSATION_BLOCK_ENDED` | 关闭当前段，保存 first_seq_no、last_seq_no、agent_count 和 last_agent_run_id。末号包含本事件。最后一个 Agent 按挂载顺序确定，无挂载时为 NULL |
 | `CONVERSATION_CLOSED` | 仅在没有开放段时追加，记录 total_events 和 last_seq_no，均含自身。此后原链拒绝追加，既有分段边界仍可分叉 |
 
-例如父链 A 的第 5、11 条是分段结束事件。B 从 A 的第 5 条分叉时，只继承 A 的 1–5，随后接 B 自身的 1、2、3 等事件。重新生成第二段时沿用第一段的结束边界，在新链重放第二段输入。首段之前没有合法边界，V1 暂定首段重做时新建根会话。
+例如父链 A 的第 5、11 条是分段结束事件。B 从 A 的第 5 条分叉时，只继承 A 的 1–5，随后接 B 自身的 1、2、3 等事件。重新生成第二段时沿用第一段的结束边界，在新链重放第二段输入。首段之前没有合法边界，首段重做时新建根会话，强制填写 `redo_of_event_id`。数据库校验目标是另一会话的首段结束事件，且操作者有权读取来源。连续重做逐次指向直接来源。该引用只供追溯，不继承上下文或访问权限。原段未结束时先收尾。
 
 ## Agent 层
 
@@ -101,11 +103,73 @@
 
 ## PostgreSQL 写入约束
 
-1. **分叉与分段。** 用复合外键校验分叉事件归属，触发器核查类型为 CONVERSATION_BLOCK_ENDED。分段结束时锁定对话计数器，检查本段每条挂载均已封口，按挂载记录生成计数和末次执行 ID。
+1. **分叉与分段。** 用复合外键校验分叉事件归属，触发器核查类型为 CONVERSATION_BLOCK_ENDED。分段结束时锁定对话头部行，检查本段每条挂载均已封口，按挂载记录生成计数和末次执行 ID。
 2. **唯一封口。** 对 agent_events 建立条件为 `event_type = 'AGENT_SEALED'` 的 agent_run_id 部分唯一索引。对 CONVERSATION_CLOSED 按 conversation_id 同样限制。触发器拒绝封口后的新写入。
-3. **连续编号与幂等。** 强制 `UNIQUE (conversation_id, seq_no)` 和 `UNIQUE (agent_run_id, step_no)`。同一事务内锁定父级计数器、按链检查 request_id、分配上一号加一并插入。重复请求内容相同则返回原记录，内容冲突则拒绝。失败整体回滚，不使用 SEQUENCE 或 IDENTITY 分配业务序号。
+3. **连续编号与幂等。** 强制 `UNIQUE (conversation_id, seq_no)` 和 `UNIQUE (agent_run_id, step_no)`。在 READ COMMITTED 事务中，先单独执行 `SELECT ... FOR UPDATE` 锁住对应的 conversations 或 agent_runs 行。取得锁后用后续语句查重、检查封口并按当前链计算 `COALESCE(MAX(seq_no), 0) + 1` 或 `COALESCE(MAX(step_no), 0) + 1`，持锁插入至提交。重复请求内容相同则返回原记录，内容冲突则拒绝。失败整体回滚，不使用 SEQUENCE 或 IDENTITY 分配业务序号。
 4. **保护历史。** 应用角色只可调用受控函数。撤销核心表的直接 INSERT、UPDATE、DELETE、TRUNCATE 权限，使用保护触发器拒绝改删和清空。pgAudit 日志外发至独立 WORM。
 5. **挂载一致。** 以复合外键匹配执行 ID 与 conversation_id，对非空 agent_run_id 建唯一索引。同一事务创建执行头、挂载事件与 AGENT_STARTED。提交前检查每次执行恰有一次挂载。复合外键引用端的目标列组合均建立对应唯一约束。
-6. **并发互斥。** 同一条链的追加和封口先取得同一计数器行锁，再检查最新封口记录。需要同时锁两层时先锁 Conversation，再锁 Agent。并发冲突导致事务中止时使用原请求键重试。
+6. **并发互斥。** 同一条链的追加和封口先取得同一头部行锁，再检查最新封口记录。需要同时锁两层时先锁 Conversation，再锁 Agent。并发冲突导致事务中止时使用原请求键重试。
 
-Agent 封口、Block 分段结束和 Conversation 关闭各自与归档任务同事务写入。归档回执独立追加，不向已关闭的链补写事件。归档流程及验证边界见 [V1 完整性设计](../README.md#v1-如何保护和核对记录)。
+Agent 封口、Block 分段结束和 Conversation 关闭各自产生可独立归档的封口事件。归档回执独立追加，不向已关闭的链补写事件。归档流程及验证边界见 [V1 完整性设计](../README.md#v1-如何保护和核对记录)。
+
+## 执行生命周期
+
+### 挂载和封口
+
+所有执行（含嵌套子执行）统一通过 `start_agent_run(...)` 创建。函数在一个事务中写入执行头、当前开放段的 `AGENT_RUN_LINKED` 和本次执行的 `AGENT_STARTED`。子执行必须与父执行同段，触发事件必须属于仍开放的父执行。每个子执行单独计入 `agent_count`。
+
+非空挂载 ID 的部分唯一索引保证最多一次。在执行头上增加 [AFTER INSERT 约束触发器](https://www.postgresql.org/docs/current/sql-createtrigger.html)，设为 `DEFERRABLE INITIALLY DEFERRED`，提交时检查恰有一条同链挂载和一条首事件。任一缺失则事务失败。
+
+父执行必须等直接子执行全部封口后才能封口，逐层保证所有后代都已结束。启动子执行、封口和恢复统一先锁对话头部行，再按祖先到后代顺序锁执行头部行，同级按 UUID 排序。取锁后重查开放状态。若启动先完成，父封口被未结束的子执行阻止。若父封口先完成，子执行启动被拒绝。段结束时仍逐条检查全部挂载。
+
+### 中断恢复
+
+1. 由外部执行服务判断超时与失联，授权人员也可显式取消。恢复请求须指定本段 USER_INPUT 事件 ID 和理由。等待人工审批或长时间无事件不能单独作为失败依据。
+2. 外部执行服务先停止旧执行者的写入授权。恢复函数按上述顺序取锁，再核对请求幂等键、当前开放段起点和执行状态。拒绝针对过期段的新请求。新挂载也必须匹配当前段起点。
+3. 在同一事务内记录恢复主体、原因、请求号和实际恢复时间。自动恢复追加 `RECOVERY_STARTED` 对话事件，人工接管使用 `HUMAN_INTERVENTION`。从叶到根只为未封口执行追加 AGENT_SEALED，失联标为 failed，显式取消标为 cancelled。保留原终态，不补造模型或工具结果。
+4. 最后追加 CONVERSATION_BLOCK_ENDED。若仅有 USER_INPUT，允许零执行结束，agent_count 为 0、last_agent_run_id 为 NULL。恢复后可接受下一段或关闭会话。重试按原请求返回既有结果，不能作用于下一段。封口只记录本系统的终止决定，外部工具是否仍在运行须另行核实。
+
+### 幂等比对
+
+每张事件表以所属链 ID 和 request_id 为唯一键。先验证身份及权限，再查重，最后才判断能否追加。已成功的请求在封口后重传仍可返回原结果。比对 event_type、已核实的主体及类型、挂载或调用关联字段、调用方提交的 payload 和 raw。创建执行时同时比对执行头的业务字段、父执行和触发事件，重试复用已生成的执行 ID。
+
+payload 按 JSONB 语义比较，排除受控函数生成的计数、时间、序号和标识。raw 仅在键命中时用 BYTEA 逐字节比较，采用 `IS NOT DISTINCT FROM` 区分 NULL 与空串。字段冲突拒绝并记录请求号，不输出正文。V1 不存幂等摘要。
+
+## 归档层
+
+### 5. archive_outbox
+
+每次执行封口、分段结束或对话关闭都在原事务内插入一条任务。写入失败则整个事务回滚。提交后才向 Worker 传递通知。
+
+| 字段 | 含义 |
+|---|---|
+| `id` | 任务 UUID 主键 |
+| `entity_type`、`seal_event_id` | 唯一定位封口事件 |
+| `conversation_id`、`agent_run_id`、`object_key` | 从封口事件确定的归属和固定对象键，仅执行任务填写执行 ID |
+| `state`、`attempt_count`、`next_retry_at` | 调度状态、领取次数与下次可领取时间 |
+| `lease_owner`、`lease_until` | 当前领取者和租约截止时间 |
+| `last_error`、`created_at`、`updated_at` | 错误码与任务时间，禁止记录正文或凭据 |
+
+Worker 通过受控函数领取到期任务、更新租约和处理结果。仅调度字段允许变更。启动和定期巡检时扫描封口事件，只补建同时缺少凭据与任务的记录，不重置冲突或退避状态。
+
+### 6. archive_receipts
+
+每次固定版本回读验证通过后追加一条凭据。凭据使用 UUID 主键 `id`，与任务分别对 `(entity_type, seal_event_id)` 和 `object_key` 施加唯一约束。二者直接关联封口事实，凭据不依赖任务行存续。
+
+| 字段 | 含义 |
+|---|---|
+| `entity_type`、`seal_event_id` | `agent_run` 对应 AGENT_SEALED，`conversation_block` 对应 CONVERSATION_BLOCK_ENDED，`conversation` 对应 CONVERSATION_CLOSED |
+| `conversation_id`、`agent_run_id`、`object_key` | 与任务采用相同推导规则 |
+| `worm_bucket`、`worm_version_id` | 存储桶与固定版本 |
+| `content_length`、`worm_etag` | 归档字节数和可选存储元数据 |
+| `retention_mode`、`retain_until`、`recorded_at` | 回读确认的保留模式、保留期限和数据库记录时间 |
+
+完整类型、约束及函数见[物理设计](pg-schema-and-functions.md)。凭据插入与任务完成同事务提交。相同凭据幂等返回，版本或内容冲突则告警。
+
+## WORM 归档与核对
+
+- **存储格式**　按[归档协议](worm-archival-and-verification.md)生成固定路径的确定性 JSON Bundle v1，原文采用 Base64。重试使用同一对象键，超时先查版本，多个版本停止自动确认。
+- **离线导出**　以 ZIP 打包固定版本 JSON 原件、核对报告与 `manifest.json`。清单记录来源、分叉与重做引用、范围、计数、恢复依据及下层版本。可另附按对象分目录的 `events.ndjson` 与 `raw/{event_id}.bin`，空正文建零字节文件，NULL 不建文件。
+- **人可读副本**　`report.html` 按顺序展示主体、UTC 时间、输入输出、干预、工具结果及终态。转义外部文本，不执行归档脚本。二进制附件标明类型、大小和路径。整链导出按固定版本递归收齐依赖，提供离线可查的完整副本。
+- **确认**　回读指定 WORM 版本，检查保留期限、清单、事件范围、终态、子版本引用与原文逐字节一致后再插入凭据。缺失依赖或内容冲突不得转为 ARCHIVED。独立核对时从存储侧枚举版本，反查数据库并报告缺项。
+- **监控**　按类型统计无凭据封口事件数、最老等待时长和封口至验证完成的延迟。等待时长从封口事件的 recorded_at 起算，重试和等待子对象均不重置。超过归档时限告警，版本冲突、保留期不足或校验失败立即告警。归档时限和保留期由部署策略明确，当前未指定数值。

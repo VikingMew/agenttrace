@@ -16,6 +16,8 @@
 | `conversation_block` | `CONVERSATION_BLOCK_ENDED` | `v1/conversations/{conversation_id}/blocks/{first_seq_no:020}-{last_seq_no:020}_{seal_event_id}.json` |
 | `conversation` | `CONVERSATION_CLOSED` | `v1/conversations/{conversation_id}/conversation_closed_{seal_event_id}.json` |
 
+六表模型中的四张核心表提供归档原文，`archive_receipts` 保存核验凭据。唯一可更新的 `archive_outbox` 仅负责调度。两张归档表分别用 `(entity_type, seal_event_id)` 唯一定位同一封口。任务 ID、租约、重试次数及客户端视图均不进入归档包。
+
 设计要点：
 - `conversation_block` 键包含 20 位零填充的起止序号与封口事件 ID，便于按字典序直接独立列出并排序。
 - 禁止使用时间戳或随机后缀生成 `object_key`，保证同一实体的重试天然幂等。
@@ -24,7 +26,7 @@
 
 1. 目标存储桶必须开启 **Bucket Versioning** 与 **Object Lock**。
 2. 写入归档对象时显式附带 `ObjectLockMode`（生产环境推荐 `COMPLIANCE`，测试/预演环境可用 `GOVERNANCE`）与 `ObjectLockRetainUntilDate`（按保留策略配置，如 7 年 / 10 年，UTC 时间）。
-3. 归档 Worker 账号仅授予目标前缀的 `s3:PutObject`、`s3:PutObjectRetention`、`s3:GetObject`、`s3:GetObjectVersion`、`s3:ListBucketVersions` 权限，**严禁**授予 `s3:DeleteObject`、`s3:DeleteObjectVersion` 与 `s3:BypassGovernanceRetention`。
+3. 归档 Worker 账号仅授予目标前缀的 `s3:PutObject`、`s3:PutObjectRetention`、`s3:GetObject`、`s3:GetObjectVersion`、`s3:GetObjectRetention`、`s3:ListBucketVersions` 权限，**严禁**授予 `s3:DeleteObject`、`s3:DeleteObjectVersion` 与 `s3:BypassGovernanceRetention`。
 4. 核对器账号仅授予只读权限（`s3:ListBucketVersions`、`s3:GetObjectVersion`、`s3:GetObjectRetention`）。
 
 ## 2. 归档包确定性格式（Bundle v1）
@@ -50,6 +52,8 @@
 时间字段一律以 UTC RFC 3339 微秒精度格式输出（如 `2026-12-19T03:22:53.123456Z`，PostgreSQL `TIMESTAMPTZ` 精度为微秒，可做到无损往返）。
 
 ### 2.2 三类归档包载荷结构
+
+以下示例省略部分事件并用占位符表示字段值。实际打包须按序包含范围内全部事件，包括恢复记录与封口事件。
 
 #### (1) `agent_run` 归档包
 
@@ -106,6 +110,7 @@
     "id": "...",
     "root_conversation_id": "...",
     "parent_conversation_id": null,
+    "redo_of_event_id": null,
     "fork_after_event_id": null
   },
   "seal_summary": {
@@ -154,6 +159,7 @@
     "id": "...",
     "root_conversation_id": "...",
     "parent_conversation_id": null,
+    "redo_of_event_id": null,
     "fork_after_event_id": null,
     "created_by": "...",
     "actor_type": "user",
@@ -195,6 +201,9 @@
 - 封口受控函数在写入 `archive_outbox` 后调用 `pg_notify('agenttrace_archive_outbox', outbox_id::text)`。
 - Worker 常驻监听 `LISTEN agenttrace_archive_outbox`，收到通知后立即调用 `claim_archive_tasks`；同时配置短周期兜底轮询（如每 2 秒）处理重试任务与断线期间堆积的任务。
 
+- 启动及定期巡检时调用 `rebuild_archive_tasks`，仅补建同时缺少任务和凭据的封口。按封口记录时间监控积压，重建和退避均不重置等待时长。
+- 领取时跳过有效租约，提交后再访问 WORM。回写沿用[受控函数](pg-schema-and-functions.md#52-函数清单)的租约校验。网络失败标记 FAILED 并退避，写入结果不明时先查版本。CONFLICT 停止自动重试并告警。
+
 ### 3.2 跨层依赖解析
 
 - `agent_run`：无下层依赖，可直接打包并上传。
@@ -215,7 +224,7 @@
        ▼
 [向 WORM 执行条件写入 PutObject(key, B, If-None-Match: *, ObjectLock)]
        │
-       ├─ 成功 ──▶ 取得固定 version_id ──▶ 调用 record_archive_receipt ──▶ ARCHIVED
+       ├─ 成功 ──▶ 按返回的 version_id 回读，执行与已有版本相同的唯一性、字节和保留策略检查
        │
        └─ 412 Precondition Failed（对象已存在）
                │
@@ -232,6 +241,8 @@
                                          └─ B != R 或保留期不符
                                                   ──▶ 标记 CONFLICT + 严重告警（禁止覆写）
 ```
+
+校验通过后，`record_archive_receipt` 在同一事务中追加固定版本凭据并将任务置为 ARCHIVED。核对器只从封口与凭据推导实体状态。
 
 > **关键不变量**：归档失败、网络异常或 `CONFLICT` **绝不**回滚或解除数据库封口，只保留 `SEALED` 状态等待人工排查或自动重试。
 
@@ -263,7 +274,8 @@
 
 4. **分支与子 Agent 拓扑核对**
    - 沿 `parent_conversation_id` 与 `fork_after_event_id` 逐级回溯至根会话，验证无环、`root_conversation_id` 一致、每个分叉点均为父链已确认存在的 `CONVERSATION_BLOCK_ENDED` 事件。
-   - 对子 Agent 验证 `parent_agent_run_id` 与 `trigger_event_id` 归属同一对话且触发事件存在且时间/挂载顺序合理。
+   - 对首段重做核验 `redo_of_event_id` 指向另一会话的首段结束事件，不将其作为继承路径。
+   - 对子 Agent 验证 `parent_agent_run_id` 与 `trigger_event_id` 归属同一对话，检查触发事件存在、父子同段、父先挂载。核对恢复时保留的主体、原因与各执行终态。
 
 ### 4.2 核对结论分级与异常码
 
@@ -294,5 +306,5 @@
 
 核对器同步提供导出能力，面向人工审计与机器复检输出两类副本（优先以 WORM 固定版本为源，并标注核对结论）：
 
-1. **机器可读副本（JSON Bundle Set）**：按继承路径导出目标分支的完整祖先分段（每级截断至 `fork_after_event_id`）及当前链的所有归档包原文、分支拓扑清单与核对报告。
+1. **机器可读副本（ZIP 封装 JSON Bundle Set）**：按继承路径导出目标分支的完整祖先分段（每级截断至 `fork_after_event_id`）及当前链的所有归档包原文、分支拓扑清单 `manifest.json` 与核对报告。ZIP 仅用于离线交付，详见[导出约定](data-model.md#worm-归档与核对)。
 2. **人可读副本（Markdown / HTML 报告）**：按时间线与分支树呈现对话继承路径、每个 Block 的用户输入、挂载的 Agent 运行（含失败、重试、模型切换、取消与终态）、人工干预与最终交付回答，附带 `recorded_at`（UTC）、操作者标识、WORM `object_key` / `version_id` 及核对结论摘要。
