@@ -113,3 +113,11 @@ Conversation Chain 记录对话节点之间的父子关系。每次 Agent 运行
 ALCOA++ 是项目的设计依据。当前项目尚未完成合规验证。
 
 详见 [PostgreSQL 组件选型与 21 CFR Part 11 控制项对照](docs/postgresql-part11.md)。
+
+## 设计文档与开发规划
+
+- [V1 数据模型与字段](docs/data-model.md)
+- [PostgreSQL 组件选型与 21 CFR Part 11 控制项对照](docs/postgresql-part11.md)
+- [PostgreSQL 物理表结构、权限与受控写入函数设计](docs/pg-schema-and-functions.md)
+- [WORM 归档协议与独立核对设计](docs/worm-archival-and-verification.md)
+- [Rust 工程架构与 V1 开发规划](docs/rust-architecture-and-roadmap.md)
