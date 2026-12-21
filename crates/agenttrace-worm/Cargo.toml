@@ -1,0 +1,15 @@
+[package]
+name = "agenttrace-worm"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+aws-sdk-s3 = { version = "1", default-features = false, features = ["rt-tokio","rustls","default-https-client"] }
+aws-config = { version = "1", default-features = false, features = ["rt-tokio","default-https-client"] }
+async-trait = "0.1"
+
+[features]
+test-store=[]

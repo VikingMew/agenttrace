@@ -1,6 +1,6 @@
 # AgentTrace V1 Rust 工程架构与开发规划
 
-设计稿，尚未实施。本文件定义 AgentTrace V1 的 Rust Workspace 模块划分、关键技术选型、采集边界与分阶段开发路线图。
+本文件定义 AgentTrace V1 的 Rust Workspace 模块划分、关键技术选型、采集边界与分阶段开发路线图。
 
 ## 1. Rust Workspace 模块划分
 
@@ -66,29 +66,20 @@ agenttrace-sdk   agenttrace-archiver   agenttrace-verifier
 ### 2.2 `WormStore` Trait 核心接口
 
 ```rust
-#[async_trait::async_trait]
+#[async_trait]
 pub trait WormStore: Send + Sync {
+    fn bucket(&self) -> &str;
     async fn put_if_absent(
         &self,
         key: &str,
-        body: Vec<u8>,
-        retention: RetentionPolicy,
-    ) -> Result<PutOutcome, WormError>;
-
-    async fn list_versions(&self, prefix: &str) -> Result<Vec<ObjectVersionMeta>, WormError>;
-
-    async fn get_version(
-        &self,
-        key: &str,
-        version_id: &str,
-    ) -> Result<VersionedObject, WormError>;
-
-    async fn get_retention(
-        &self,
-        key: &str,
-        version_id: &str,
-    ) -> Result<Option<RetentionInfo>, WormError>;
+        bytes: Vec<u8>,
+        policy: Retention,
+    ) -> Result<PutOutcome>;
+    async fn list_versions(&self, prefix: &str) -> Result<Vec<Version>>;
+    async fn get_version(&self, key: &str, id: &str) -> Result<Vec<u8>>;
+    async fn get_retention(&self, key: &str, id: &str) -> Result<Option<Retention>>;
 }
+
 ```
 
 其中 `PutOutcome` 显式返回 `Created { version_id, etag, content_length }` 或 `AlreadyExists`，强迫上层归档流程进入版本读取与逐字节冲突核对分支。
@@ -170,15 +161,12 @@ pub trait WormStore: Send + Sync {
   2. 验证 `pgAudit` 日志能通过 `txid` / 事务上下文关联到业务操作者与 `request_id`（§11.10(e)）。
   3. 固化版本基线、迁移变更记录与验证报告模板（§11.10(k)）。
 
-## 4. 明确边界与进入编码前待拍板的细节
+## 4. 实现边界与部署选项
 
 **V1 明确不做**：
 - 不内置应用层身份认证与访问控制（ACL/鉴权由外部接入方负责，AgentTrace 只记录传入的 `actor_id`/`actor_type` 并校验数据完整性）。
 - 暂不构建针对回滚事务的独立外部请求审计存储（数据库侧仍由 PostgreSQL / `pgAudit` 记录事务与 `at:<request_id>` 标签，后续按需扩展）。
 
-以下技术细节不影响当前总体架构，在进入 M1/M2 编码前建议确认：
+V1 使用 SQLx 与 Tokio。HUMAN_INTERVENTION 仅允许在开放段内。SDK 采集入口由调用方指定正文上限，Bundle v1 使用内存中的 JSON 与 Base64。部署方按工作进程指定统一保留天数和报警时限，同一队列的进程配置须一致。大对象流式归档和分租户保留策略留给后续版本。
 
-1. **数据库驱动选择**：优先 `sqlx`（支持内嵌迁移和 `PgListener`，开发效率高）还是 `tokio-postgres`（更贴近底层协议）？
-2. **`HUMAN_INTERVENTION` 边界**：V1 暂定仅允许在开放的 ConversationBlock 内记录。是否存在需要在 Block 之外（段间）记录人工干预的业务场景？
-3. **单条 `raw` 体积上限**：Bundle v1 采用确定性 JSON + Base64 编码，对中小文本/工具载荷最简洁；如果单次 Agent 运行预期包含几十 MB 以上的二进制媒体（如截图/音视频/大文件），是否需要在 M2 前就预留大对象分片或 tar 流式归档方案（Bundle v2）？
-4. **WORM 保留期配置粒度**：全库统一默认保留期（如 7 年），还是需要按租户/对话/合规策略在封口或归档配置中区分保留期？
+[运行手册](operations.md)列出实际命令及运维约束，[验证记录](validation.md)列出可重复执行的测试。

@@ -1,0 +1,14 @@
+[package]
+name = "agenttrace-archiver"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+agenttrace-core = { path = "../agenttrace-core" }
+agenttrace-pg = { path = "../agenttrace-pg" }
+agenttrace-worm = { path = "../agenttrace-worm" }
+anyhow.workspace = true
+chrono.workspace = true
+tokio.workspace = true
+sqlx.workspace = true
+tracing="0.1"

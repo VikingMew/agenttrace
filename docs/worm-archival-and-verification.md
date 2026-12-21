@@ -1,6 +1,6 @@
 # AgentTrace V1 WORM 归档协议与独立核对设计
 
-设计稿，尚未实施。本文件细化 [V1 完整性设计](../README.md#5-封口后立即归档到-worm) 中封口即归档的对象格式、幂等与依赖协议，以及独立核对器（Verifier）的双向核对算法与副本导出规范。
+本文件细化 [V1 完整性设计](../README.md#5-封口后立即归档到-worm) 中封口即归档的对象格式、幂等与依赖协议，以及独立核对器（Verifier）的双向核对算法与副本导出规范。
 
 > **V1 原则重申**：归档与核对不依赖应用层哈希链。完整性通过“确定性原文打包 + WORM 对象版本锁定 + 双向逐字节比对”保证。
 
@@ -86,6 +86,8 @@
   "events": [
     {
       "id": "...",
+      "actor_id": "...",
+      "actor_type": "agent",
       "step_no": 1,
       "request_id": "...",
       "event_type": "AGENT_STARTED",
@@ -212,6 +214,8 @@
 
 ### 3.3 幂等写入与冲突检测流程
 
+Worker 每次先枚举精确键的版本。已有对象直接走下图的版本检查路径。S3 适配器对指定版本调用 HeadObject 获取锁模式和期限，再用 GetObject 回读。保留期至少覆盖自封口起配置的天数。每次领取一条任务，租约为 120 秒。重试间隔为 2 的领取次数次方秒，上限 512 秒。
+
 ```text
 [领取 Outbox 任务]
        │
@@ -265,7 +269,7 @@
      - 首条 `step_no == 1` 且 `event_type == 'AGENT_STARTED'`（防开头篡改）。
      - `step_no` 严格从 `1` 连续递增至 `seal_summary.last_step_no`，无跳号、无重复、无乱序（防中间插入/删除/重排）。
      - 末条为 `AGENT_SEALED`，实际条数 == `total_steps`，且数据库中不存在 `step_no > last_step_no` 的尾随事件（防截断与封口后追加）。
-     - 逐条比对 `id`、`request_id`、`event_type`、`call_id`、`payload`、`recorded_at`，并对 `raw` 执行**逐字节相等比对**（包括 `NULL` vs 零长度区分及 `payload.parts` 偏移/长度边界自检）。
+     - 逐条比对 `id`、`request_id`、`event_type`、`call_id`、`actor_id`、`actor_type`、`payload`、`recorded_at`，并对 `raw` 执行**逐字节相等比对**（包括 `NULL` vs 零长度区分及 `payload.parts` 偏移/长度边界自检）。
 
 3. **ConversationBlock 与 Conversation 核对**
    - 核对本段内事件 `seq_no` 从 `first_seq_no` 连续递增至 `last_seq_no`，条数一致，逐字节比对 `raw` 与全部字段。

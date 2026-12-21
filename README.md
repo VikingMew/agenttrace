@@ -2,7 +2,17 @@
 
 AgentTrace 面向 ALCOA++ 数据完整性要求，目标是用 PostgreSQL 存储 AI Agent 的执行轨迹，让验证者能够独立核对一次运行从开始到结束的完整记录。
 
-**项目状态**　设计阶段。以下为目标能力，存储和验证功能尚未实现。
+**项目状态**　V1 已提供 PostgreSQL 迁移、Rust 写入 SDK、S3 归档进程、独立核对和 ZIP 导出。生产 WORM 策略和合规性仍需在目标环境验证。
+
+## 开发与验证
+
+```sh
+cargo build --locked --workspace
+cargo run --locked -p agenttrace-cli -- --help
+tests/run.sh
+```
+
+测试需要 PostgreSQL 服务端工具和匹配的 pgAudit，使用私有套接字启动临时集群。完整 S3 模拟测试、运行参数与角色配置见[运行手册](docs/operations.md)。验收范围见[验证记录](docs/validation.md)。
 
 ## 两层模型
 

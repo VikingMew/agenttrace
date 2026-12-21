@@ -1,6 +1,6 @@
 # AgentTrace V1 PostgreSQL 物理设计
 
-设计稿，尚未实施。本文件将 [V1 数据模型](data-model.md) 与 [完整性设计](../README.md#v1-如何保护和核对记录) 细化为可落地的 PostgreSQL 表结构、约束、触发器、角色权限、受控写入函数与 `pgAudit` 关联方案。
+本文件将 [V1 数据模型](data-model.md) 与 [完整性设计](../README.md#v1-如何保护和核对记录) 细化为可落地的 PostgreSQL 表结构、约束、触发器、角色权限、受控写入函数与 `pgAudit` 关联方案。
 
 ## 1. Schema 与表分类
 
@@ -17,12 +17,12 @@
 
 > 审计事实表均挂载 `BEFORE UPDATE OR DELETE OR TRUNCATE` 保护触发器；`archive_receipts` 同样属于不可变审计证据。
 
-## 2. 物理表与约束草案
+## 2. 物理表与约束
 
 ### 2.1 核心审计事实表
 
 ```sql
-CREATE SCHEMA IF NOT EXISTS agenttrace;
+CREATE SCHEMA agenttrace;
 
 -- 1. 对话链头部
 CREATE TABLE agenttrace.conversations (
@@ -77,13 +77,13 @@ CREATE TABLE agenttrace.conversation_events (
             AND jsonb_typeof(payload->'last_seq_no') = 'number'
             AND jsonb_typeof(payload->'agent_count') = 'number'
             AND (payload->>'first_seq_no')::BIGINT >= 1
-            AND (payload->>'first_seq_no')::BIGINT <= seq_no
+            AND (payload->>'first_seq_no')::BIGINT < seq_no
             AND (payload->>'last_seq_no')::BIGINT = seq_no
             AND (payload->>'agent_count')::BIGINT >= 0
             AND (
-                ((payload->>'agent_count')::BIGINT = 0 AND (NOT (payload ? 'last_agent_run_id') OR jsonb_typeof(payload->'last_agent_run_id') = 'null'))
+                ((payload->>'agent_count')::BIGINT = 0 AND (jsonb_typeof(payload->'last_agent_run_id') = 'null'))
                 OR
-                ((payload->>'agent_count')::BIGINT > 0 AND jsonb_typeof(payload->'last_agent_run_id') = 'string')
+                ((payload->>'agent_count')::BIGINT > 0 AND jsonb_typeof(payload->'last_agent_run_id') = 'string' AND (payload->>'last_agent_run_id')::uuid IS NOT NULL)
             ),
             FALSE
         )
@@ -156,6 +156,8 @@ ALTER TABLE agenttrace.conversation_events
 CREATE TABLE agenttrace.agent_events (
     id           UUID PRIMARY KEY,
     agent_run_id UUID NOT NULL REFERENCES agenttrace.agent_runs (id),
+    actor_id UUID NOT NULL,
+    actor_type TEXT NOT NULL CHECK (actor_type IN ('user','system','agent')),
     step_no      BIGINT NOT NULL CHECK (step_no >= 1),
     request_id   UUID NOT NULL,
     event_type   TEXT NOT NULL CHECK (event_type IN (
@@ -278,6 +280,8 @@ CREATE TABLE agenttrace.archive_receipts (
 - `v_conversation_block_status`：针对已产生 `CONVERSATION_BLOCK_ENDED` 的分段，按是否存在对应 `archive_receipts` 推导 `SEALED` / `ARCHIVED`；按 `seq_no` 倒序查找最近的 `USER_INPUT` 或 `CONVERSATION_BLOCK_ENDED`，若为前者，则另有一个从该输入开始的 `OPEN` 段。
 - `v_conversation_status`：按是否存在 `CONVERSATION_CLOSED` 与对应 `archive_receipts` 推导 `OPEN` / `SEALED` / `ARCHIVED`。
 
+另有 `archive_health` 按封口类型聚合等待数量、最老等待秒数和历史最大归档延迟。
+
 ## 3. 保护触发器与数据库级不变量
 
 即使未来有高权限维护误操作，触发器也应兜底阻止破坏完整性不变量：
@@ -312,7 +316,7 @@ CREATE TABLE agenttrace.archive_receipts (
 2. **锁与编号**：在 READ COMMITTED 下单独执行 `SELECT ... FOR NO KEY UPDATE` 锁定所属头部行。`FOR NO KEY UPDATE` 在并发追加/封口之间保持完全互斥，同时兼容外键插入隐式获取的 `FOR KEY SHARE`（避免阻塞 `fork_conversation`、`archive_outbox`、`archive_receipts` 写入或引发跨表死锁）。跨层先锁 `conversations`，再按祖先到后代、同级 UUID 升序锁 `agent_runs`。锁后用后续语句先检查幂等、再检查封口状态，按链取 `COALESCE(MAX(seq_no), 0) + 1` 或 `COALESCE(MAX(step_no), 0) + 1`。持锁插入至事务结束，回滚不占号。锁定头部不改写头部。
 3. **无哈希链的幂等校验**：
    - 追加事件时，先按 `(conversation_id, request_id)` 或 `(agent_run_id, request_id)` 查询已存在记录（先查重、后判封口，已成功的请求在封口后重传仍返回原结果）。
-   - 若已存在：逐字段比对业务输入（`event_type`、`payload`、`raw IS NOT DISTINCT FROM`、`actor_id`/`actor_type`/`call_id` 等，不含 `recorded_at` 与 `id`）。完全一致则返回原记录；任一字段不同则抛出固定 SQLSTATE（如 `P0002` / `idempotency_conflict`），拒绝写入。
+   - 若已存在：逐字段比对业务输入（`event_type`、`payload`、`raw IS NOT DISTINCT FROM`、`actor_id`/`actor_type`/`call_id` 等，不含 `recorded_at` 与 `id`）。完全一致则返回原记录；任一字段不同则抛出固定 SQLSTATE（如 `AT001` / `idempotency_conflict`），拒绝写入。
 4. **首段与状态机约束**：
    - 无开放段且未关闭时：只允许 `USER_INPUT`（开启新段）或 `CONVERSATION_CLOSED`（关闭对话）。
    - 存在开放段时：允许 `AGENT_RUN_LINKED`、`HUMAN_INTERVENTION`、`RECOVERY_STARTED`、`ASSISTANT_OUTPUT`、`CONVERSATION_BLOCK_ENDED`；禁止再次 `USER_INPUT` 或直接 `CONVERSATION_CLOSED`。
@@ -320,15 +324,18 @@ CREATE TABLE agenttrace.archive_receipts (
 
 ### 5.2 函数清单
 
+下列参数名描述业务含义，按位置调用，实际 SQL 定义见[迁移 0003](../migrations/0003_controlled_functions.sql)。`p_agent_meta` 为单个 JSONB 对象。对话事件中的 USER_INPUT 传空段标识，其余传目标输入事件 ID。所有 Agent 事件均保存当次主体。SQLSTATE 映射见[运行手册](operations.md)。
+
+
 | 函数名 | 锁目标 | 核心事务步骤 |
 | --- | --- | --- |
 | `create_root_conversation(p_conversation_id, p_created_by, p_actor_type, p_redo_of_event_id)` | 新主键 | 创建根会话，首段重做时校验 `redo_of_event_id` 指向另一会话的首段结束事件，不继承历史（V1 不内置鉴权） |
 | `fork_conversation(p_conversation_id, p_parent_conversation_id, p_fork_after_event_id, p_created_by, p_actor_type)` | 读取不可变父事件 | 核验分段结束边界，继承根 ID，创建子链。客户端自行选择当前分支 |
-| `append_conversation_event(p_conversation_id, p_request_id, p_event_type, p_actor_id, p_actor_type, p_payload, p_raw)` | 对话头 | 按段状态追加 USER_INPUT、HUMAN_INTERVENTION 或 ASSISTANT_OUTPUT |
-| `start_agent_run(p_conversation_id, p_link_request_id, p_start_request_id, p_agent_meta..., p_parent_agent_run_id, p_trigger_event_id, p_link_payload, p_start_payload, p_start_raw, p_input_event_id)` | 对话头、可选父执行头 | 匹配当前段输入 ID，核对父执行同段且开放、触发事件归属正确；由服务端生成执行 ID，原子插入执行头、挂载与首事件（幂等重试复用已生成的执行 ID） |
-| `append_agent_event(p_agent_run_id, p_request_id, p_event_type, p_call_id, p_payload, p_raw)` | 执行头 | 仅开放执行可追加模型、工具、错误、重试或模型切换事件 |
-| `seal_agent_run(p_agent_run_id, p_request_id, p_outcome, p_extra_payload, p_raw)` | 对话头、本执行头及直接子执行头（按 UUID 升序） | 校验直接子执行全部封口后追加 AGENT_SEALED，填充终态和步数 |
-| `end_conversation_block(p_conversation_id, p_request_id, p_actor_id, p_actor_type, p_extra_payload)` | 对话头、本段执行头（祖先到后代、同级 UUID 升序） | 核实全部挂载已封口，按挂载顺序统计数量与末次执行，写入含起止序号的 CONVERSATION_BLOCK_ENDED |
+| `append_conversation_event(p_conversation_id, p_request_id, p_event_type, p_actor_id, p_actor_type, p_payload, p_raw, p_input_event_id)` | 对话头 | 按段状态追加 USER_INPUT、HUMAN_INTERVENTION 或 ASSISTANT_OUTPUT |
+| `start_agent_run(p_conversation_id, p_link_request_id, p_start_request_id, p_agent_meta, p_parent_agent_run_id, p_trigger_event_id, p_link_payload, p_start_payload, p_start_raw, p_input_event_id, p_actor_id, p_actor_type)` | 对话头、可选父执行头 | 匹配当前段输入 ID，核对父执行同段且开放、触发事件归属正确；由服务端生成执行 ID，原子插入执行头、挂载与首事件（幂等重试复用已生成的执行 ID） |
+| `append_agent_event(p_agent_run_id, p_request_id, p_event_type, p_call_id, p_payload, p_raw, p_actor_id, p_actor_type)` | 执行头 | 仅开放执行可追加模型、工具、错误、重试或模型切换事件 |
+| `seal_agent_run(p_agent_run_id, p_request_id, p_outcome, p_extra_payload, p_raw, p_actor_id, p_actor_type)` | 对话头、本执行头及直接子执行头（按 UUID 升序） | 校验直接子执行全部封口后追加 AGENT_SEALED，填充终态和步数 |
+| `end_conversation_block(p_conversation_id, p_request_id, p_actor_id, p_actor_type, p_extra_payload, p_input_event_id)` | 对话头、本段执行头（祖先到后代、同级 UUID 升序） | 核实全部挂载已封口，按挂载顺序统计数量与末次执行，写入含起止序号的 CONVERSATION_BLOCK_ENDED |
 | `recover_conversation_block(p_conversation_id, p_input_event_id, p_recovery_request_id, p_block_end_request_id, p_actor_id, p_actor_type, p_reason, p_outcome)` | 对话头、本段执行头（祖先到后代、同级 UUID 升序） | 按[中断恢复](data-model.md#中断恢复)核对段起点，以 `p_recovery_request_id` 记录接管并从叶到根封口未结束执行，再以 `p_block_end_request_id` 结束本段（V1 不内置鉴权） |
 | `close_conversation(p_conversation_id, p_request_id, p_actor_id, p_actor_type, p_extra_payload)` | 对话头 | 无开放段时追加 CONVERSATION_CLOSED，记录含自身的总数与末号 |
 | `rebuild_archive_tasks(p_limit)` | 任务唯一键 | 从三类封口事件补建同时缺少凭据和任务的记录，唯一键冲突跳过，保留已有调度状态 |

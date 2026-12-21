@@ -1,0 +1,16 @@
+[package]
+name = "agenttrace-sdk"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+agenttrace-core = { path = "../agenttrace-core" }
+agenttrace-pg = { path = "../agenttrace-pg" }
+anyhow.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+tracing = "0.1"
+
+[dev-dependencies]
+sqlx.workspace = true
+tokio.workspace = true

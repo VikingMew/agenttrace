@@ -1,6 +1,6 @@
 # AgentTrace V1 数据模型
 
-设计稿，尚未实施。两层分别使用不可变头部和只追加的事件流。ConversationBlock 是同一对话中相邻两次分段边界之间的事件区间，不单独建表。V1 共六张表。四张核心表和 `archive_receipts` 只追加，仅 `archive_outbox` 允许更新调度状态。当前视图由客户端维护。
+两层分别使用不可变头部和只追加的事件流。ConversationBlock 是同一对话中相邻两次分段边界之间的事件区间，不单独建表。V1 共六张表。四张核心表和 `archive_receipts` 只追加，仅 `archive_outbox` 允许更新调度状态。当前视图由客户端维护。
 
 ## 字段约定
 
@@ -88,6 +88,7 @@
 | 字段 | 类型 | 含义 |
 |---|---|---|
 | `agent_run_id` | UUID | 引用 agent_runs.id |
+| `actor_id`、`actor_type` | UUID、TEXT | 当前事件的操作者，由调用方核验并声明，独立于执行发起者 |
 | `step_no` | BIGINT | 当前执行内从 1 连续递增 |
 | `call_id` | TEXT NULL | 调用关联键，配对并行调用及其结果。每次重试使用新调用 ID |
 
@@ -129,7 +130,12 @@ Agent 封口、Block 分段结束和 Conversation 关闭各自产生可独立归
 3. 在同一事务内记录恢复主体、原因、请求号和实际恢复时间。自动恢复以 `recovery_request_id` 追加 `RECOVERY_STARTED` 对话事件，人工接管使用 `HUMAN_INTERVENTION`。从叶到根只为未封口执行追加 AGENT_SEALED（各执行分属不同 `agent_run_id` 链，可共用 `recovery_request_id`），失联标为 failed，显式取消标为 cancelled。保留原终态，不补造模型或工具结果。
 4. 最后以 `block_end_request_id` 追加 CONVERSATION_BLOCK_ENDED（与前述恢复事件在 `conversation_events` 中满足 `UNIQUE (conversation_id, request_id)`）。若仅有 USER_INPUT，允许零执行结束，agent_count 为 0、last_agent_run_id 为 NULL。恢复后可接受下一段或关闭会话。重试按原请求返回既有结果，不能作用于下一段。封口只记录本系统的终止决定，外部工具是否仍在运行须另行核实。
 
+恢复两个请求号必须不同。两条记录同时存在且与本次输入一致才允许重放。单键命中或任意字段冲突返回 AT001。即使没有挂载，恢复与结束事件也会在 `payload.recovery` 中保存段输入 ID、两个请求号、理由和终态。
+
 ### 幂等比对
+
+启动执行先以 `(conversation_id, link_request_id)` 查找挂载，由挂载取得既有执行 ID，再核对首事件请求号、段输入、执行配置、触发来源及原文。所有针对开放段的写入均需携带目标 USER_INPUT 的 ID，追加到执行链的事件由执行 ID 绑定所属段。过期请求拒绝写入。
+
 
 每张事件表以所属链 ID 和 request_id 为唯一键。V1 不内置应用鉴权，受控函数内先查重，再判断能否追加；已成功的请求在封口后重传仍可返回原结果。比对 event_type、传入的主体及类型、挂载或调用关联字段、调用方提交的 payload 和 raw。创建执行时由受控函数生成执行 ID，幂等校验同时比对执行头的业务字段、父执行和触发事件，重试复用已生成的执行 ID。
 

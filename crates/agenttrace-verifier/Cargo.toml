@@ -1,0 +1,21 @@
+[package]
+name = "agenttrace-verifier"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+agenttrace-core = { path = "../agenttrace-core" }
+agenttrace-pg = { path = "../agenttrace-pg" }
+agenttrace-worm = { path = "../agenttrace-worm" }
+anyhow.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+sqlx.workspace = true
+zip = {version="4",default-features=false}
+
+[dev-dependencies]
+agenttrace-sdk={path="../agenttrace-sdk"}
+agenttrace-archiver={path="../agenttrace-archiver"}
+agenttrace-worm={path="../agenttrace-worm",features=["test-store"]}
+tokio.workspace=true
